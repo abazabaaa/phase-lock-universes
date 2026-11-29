@@ -62,7 +62,7 @@ pnpm install
 pnpm run dev
 ```
 
-The dev and production build scripts compile `circle-wasm` and generate lossless rasters for the default 1600 × 900 tapestry and the Atlas at each Pulse Tilt slider step. The browser fetches only the rasters needed for the current state. Other views and off-grid Atlas values from share links are computed on demand in Web Workers, with a main-thread fallback when workers are unavailable. Vite serves the dev app at `http://127.0.0.1:5174`.
+The dev and production build scripts compile `circle-wasm` and generate lossless rasters for the default 1600 × 900 tapestry and the Atlas at 0.01 Pulse Tilt intervals. The browser fetches only the rasters needed for the current state. Other views and off-grid Atlas values are computed on demand in Web Workers, with a main-thread fallback when workers are unavailable. Vite serves the dev app at `http://127.0.0.1:5174`.
 
 ### Production Build & Preview
 

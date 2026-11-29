@@ -9,7 +9,7 @@ export interface TapestryView {
   thMax: number;
 }
 
-export type TapestryMotion = "navigation" | "pinch" | "parameters";
+export type TapestryMotion = "navigation" | "pinch" | "parameters" | "slider";
 
 export interface TapestryOverlayOptions {
   view: TapestryView;
@@ -78,6 +78,9 @@ const REF_TH_MAX = 1.0;
 
 const MOTION_N_TRANS = 420;
 const MOTION_N_PLOT = 480;
+const SLIDER_SAMPLES = { nTrans: 300, nPlot: 320 };
+const FAST_SLIDER_SAMPLES = { nTrans: 220, nPlot: 240 };
+const SLIDER_FRAME_BUDGET_MS = 1000 / 60;
 const MIN_REPROJECTED_COVERAGE = 0.8;
 const MIN_REPROJECTED_DETAIL = 0.55;
 const MIN_MOTION_DETAIL = 0.65;
@@ -271,6 +274,7 @@ export class TapestryRenderer {
   private workers: TapestryWorkerPool | null = null;
   private activeJob: (RenderTarget & { motion: boolean; followsPinch?: boolean }) | null = null;
   private latestMotion: { target: RenderTarget; mode: TapestryMotion } | null = null;
+  private fastSliderSampling = false;
   private refiningOnMain = false;
   private refineProgress = 1;
   private referenceFrame: PresentedFrame | null = null;
@@ -565,6 +569,7 @@ export class TapestryRenderer {
   ): void {
     if (this.destroyed || wasm.isDisposed) return;
     this.latestMotion = null;
+    this.fastSliderSampling = false;
     const target = this.renderTarget(k, a2, view);
     if (this.presentCached(target)) return;
     this.presentForTarget(wasm, target, followPinch);
@@ -584,7 +589,8 @@ export class TapestryRenderer {
     if (this.presentCached(target)) return;
     this.presentForTarget(wasm, target, mode === "pinch");
     const presented = this.lastPresentedFrame;
-    if (mode === "parameters" && !this.activeJob && presented && renderKey(presented) === target.key) return;
+    if ((mode === "parameters" || mode === "slider") && !this.activeJob &&
+        presented && renderKey(presented) === target.key) return;
 
     if (!this.workers?.isAvailable) {
       // Give the main-thread fallback room to draw the gesture. Release starts exact refinement.
@@ -700,7 +706,8 @@ export class TapestryRenderer {
 
   private continueMotion(wasm: CircleWasmBridge, target: RenderTarget, mode: TapestryMotion): void {
     const { key, params } = target;
-    if (mode !== "parameters" && this.projectedDetail(this.lastPresentedFrame, params) >= MIN_MOTION_DETAIL) {
+    if ((mode === "navigation" || mode === "pinch") &&
+        this.projectedDetail(this.lastPresentedFrame, params) >= MIN_MOTION_DETAIL) {
       this.startExact(wasm, target, mode === "pinch");
       return;
     }
@@ -711,7 +718,11 @@ export class TapestryRenderer {
     this.activeJob = job;
     this.refiningOnMain = false;
     this.refineProgress = 0;
-    const motionParams = { ...params, nTrans: MOTION_N_TRANS, nPlot: MOTION_N_PLOT };
+    const samples = mode === "slider"
+      ? (this.fastSliderSampling ? FAST_SLIDER_SAMPLES : SLIDER_SAMPLES)
+      : { nTrans: MOTION_N_TRANS, nPlot: MOTION_N_PLOT };
+    const motionParams = { ...params, ...samples };
+    const startedAt = performance.now();
     const failed = (): void => {
       if (this.activeJob === job) this.activeJob = null;
     };
@@ -723,7 +734,11 @@ export class TapestryRenderer {
         if (!latest) return;
 
         const frame = { ...motionParams, rgba };
-        if (latest.mode === "parameters") {
+        if (mode === "slider" && latest.mode === "slider" &&
+            performance.now() - startedAt > SLIDER_FRAME_BUDGET_MS) {
+          this.fastSliderSampling = true;
+        }
+        if (latest.mode === "parameters" || latest.mode === "slider") {
           this.showFrame(key, frame);
         } else {
           this.presentMotionFrame(latest.target, frame, latest.mode === "pinch");
