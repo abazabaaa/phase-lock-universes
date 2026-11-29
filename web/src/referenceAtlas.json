@@ -1,0 +1,12 @@
+{
+  "params": {
+    "a2": 0,
+    "width": 240,
+    "height": 160,
+    "kMin": 0,
+    "kMax": 3.2
+  },
+  "tiltScale": 100,
+  "minTiltStep": -45,
+  "maxTiltStep": 45
+}

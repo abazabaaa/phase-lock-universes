@@ -82,6 +82,16 @@ export interface CircleWasmExports extends WebAssembly.Exports {
     kMin: number,
     kMax: number,
   ): void;
+  atlas_begin_strip(
+    handle: number,
+    a2: number,
+    width: number,
+    height: number,
+    kMin: number,
+    kMax: number,
+    startRow: number,
+    endRow: number,
+  ): void;
   atlas_step(handle: number, maxRows: number): number;
   atlas_compute(
     handle: number,
@@ -218,6 +228,7 @@ const REQUIRED_EXPORTS: readonly (keyof CircleWasmExports)[] = [
   "tapestry_height",
   "tapestry_done_cols",
   "atlas_begin",
+  "atlas_begin_strip",
   "atlas_step",
   "atlas_compute",
   "atlas_rgba_ptr",
@@ -448,6 +459,26 @@ export class CircleWasmBridge {
       params.kMin ?? 0.0,
       params.kMax ?? 3.2,
     );
+  }
+
+  beginAtlasStrip(params: AtlasParams, startRow: number, endRow: number): void {
+    this.ex.atlas_begin_strip(
+      this.assertAlive(),
+      params.a2,
+      params.width >>> 0,
+      params.height >>> 0,
+      params.kMin ?? 0.0,
+      params.kMax ?? 3.2,
+      startRow >>> 0,
+      endRow >>> 0,
+    );
+  }
+
+  copyAtlasRgba(): Uint8ClampedArray<ArrayBuffer> {
+    const handle = this.assertAlive();
+    const ptr = this.ex.atlas_rgba_ptr(handle) >>> 0;
+    const len = this.ex.atlas_rgba_len(handle) >>> 0;
+    return new Uint8ClampedArray(this.buffer(), ptr, len).slice();
   }
 
   /** Advances chunked atlas render by up to `maxRows` rows. Returns remaining rows. */

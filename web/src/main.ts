@@ -37,6 +37,7 @@ import {
 import { BeatClockPanel } from "./panels/beatClockPanel";
 import { FoldingCurvePanel } from "./panels/foldingCurvePanel";
 import { UniverseAtlasPanel } from "./panels/universeAtlasPanel";
+import { loadReferenceAtlas, REFERENCE_ATLAS } from "./referenceAtlas";
 import { isReferenceTapestry } from "./referenceTapestry";
 import {
   TapestryRenderer,
@@ -55,16 +56,15 @@ const REF_OM_MIN = REF_PRESET.omMin;
 const REF_OM_MAX = REF_PRESET.omMax;
 const REF_OM_SPAN = REF_OM_MAX - REF_OM_MIN;
 
-const ATLAS_WIDTH = 240;
-const ATLAS_HEIGHT = 160;
-const ATLAS_K_MIN = 0.0;
-const ATLAS_K_MAX = 3.2;
+const { height: ATLAS_HEIGHT, kMin: ATLAS_K_MIN, kMax: ATLAS_K_MAX } = REFERENCE_ATLAS;
+const ATLAS_ASSET_CACHE_SIZE = 8;
 const ATLAS_FALLBACK_ROWS_PER_FRAME = 2;
 
 const MAX_ZOOM = 2000;
 const TWIN_EPS0 = 1e-4;
 const BEAT_STEP_INTERVAL_SEC = 0.145;
-const ATLAS_DEBOUNCE_MS = 110;
+const ATLAS_DEBOUNCE_MS = 32;
+const PREVIEW_SETTLE_MS = 48;
 const HASH_SYNC_DEBOUNCE_MS = 180;
 
 const DOUBLE_CLICK_RESTORE_WINDOW_MS = 450;
@@ -151,17 +151,20 @@ function formatZoom(zoom: number): string {
   return `${Math.round(zoom)}×`;
 }
 
+let timestampFormat: Intl.DateTimeFormat | undefined;
+
 function formatTimestamp(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) {
     return "";
   }
-  return date.toLocaleString(undefined, {
+  timestampFormat ??= new Intl.DateTimeFormat(undefined, {
     month: "short",
     day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
   });
+  return timestampFormat.format(date);
 }
 
 function buildInitialState(hash: string): AppState {
@@ -369,6 +372,14 @@ async function boot(): Promise<void> {
   const metaEnv = (import.meta as ImportMeta & { env?: { BASE_URL?: string } }).env;
   const assetBase = metaEnv?.BASE_URL ?? "/";
   const wasmUrl = `${assetBase}wasm/circle_wasm.wasm`;
+
+  function requestAtlasAsset(a2: number) {
+    const abort = new AbortController();
+    const frame = loadReferenceAtlas(assetBase, { ...REFERENCE_ATLAS, a2 }, abort.signal);
+    return { a2, abort, frame };
+  }
+
+  let atlasAssetRequest: ReturnType<typeof requestAtlasAsset> | null = requestAtlasAsset(state.a2);
   const renderer = new TapestryRenderer(gpuCanvas, overlayCanvas, assetBase, updateBackendBadge);
   if (isReferenceTapestry(state.k, state.a2, state.view)) renderer.preloadReference();
   const backendReady = renderer.init();
@@ -378,6 +389,7 @@ async function boot(): Promise<void> {
     module = await CircleWasmBridge.compileFromUrl(wasmUrl);
     wasm = await CircleWasmBridge.fromModule(module);
   } catch (err) {
+    atlasAssetRequest.abort.abort();
     renderer.destroy();
     const message = err instanceof Error ? err.message : String(err);
     conceptRegimeBadge.textContent = "Engine Error";
@@ -425,8 +437,12 @@ async function boot(): Promise<void> {
   let atlasFrame: AtlasFrame | null = null;
   let atlasRemainingRows = 0;
   let requestedAtlasA2 = Number.NaN;
+  const atlasAssetCache = new Map<number, AtlasFrame>();
 
   let renderRequestId: number | null = null;
+  let previewSettleTimer: number | null = null;
+  let previewRequested = false;
+  let probeRefreshPending = false;
   let atlasDebounceTimer: number | null = null;
   let hashDebounceTimer: number | null = null;
   let draggingCompareDivider = false;
@@ -435,6 +451,7 @@ async function boot(): Promise<void> {
   let compareSnapshot: CompareSnapshot | null = null;
   let lastPinBeforeTap: TapPinSnapshot | null = null;
   let lastDrawerOpener: HTMLElement | null = null;
+  let renderedGuideCompletion = "";
 
   function isEngineReady(): boolean {
     return !isDisposed && !wasm.isDisposed;
@@ -505,23 +522,51 @@ async function boot(): Promise<void> {
     };
   }
 
-  function scheduleInteractiveTapestryRender(): void {
-    if (!isEngineReady() || renderRequestId !== null) return;
+  function scheduleInteractiveTapestryRender(preview: boolean): void {
+    if (!isEngineReady()) return;
+    clearPreviewSettleTimer();
+    previewRequested = preview;
+    if (preview) {
+      previewSettleTimer = window.setTimeout(() => {
+        previewSettleTimer = null;
+        scheduleSettledTapestryRender();
+      }, PREVIEW_SETTLE_MS);
+    }
+    if (renderRequestId !== null) return;
     renderRequestId = window.requestAnimationFrame(() => {
       renderRequestId = null;
-      scheduleSettledTapestryRender();
+      if (!previewRequested) {
+        scheduleSettledTapestryRender();
+        return;
+      }
+      renderer.schedulePreview(wasm, state.k, state.a2, state.view);
+      overlayDirty = true;
+      updateLiveStatusPill();
     });
+  }
+
+  function clearPreviewSettleTimer(): void {
+    if (previewSettleTimer === null) return;
+    window.clearTimeout(previewSettleTimer);
+    previewSettleTimer = null;
   }
 
   function scheduleSettledTapestryRender(): void {
     if (!isEngineReady()) return;
+    clearPreviewSettleTimer();
     if (renderRequestId !== null) {
       window.cancelAnimationFrame(renderRequestId);
       renderRequestId = null;
     }
+    flushPendingProbe();
     renderer.scheduleRender(wasm, state.k, state.a2, state.view);
     overlayDirty = true;
     updateLiveStatusPill();
+  }
+
+  function presentAtlas(frame: AtlasFrame): void {
+    atlasFrame = frame;
+    atlasDirty = true;
   }
 
   function startAtlasRender(immediate: boolean): void {
@@ -530,28 +575,52 @@ async function boot(): Promise<void> {
       window.clearTimeout(atlasDebounceTimer);
       atlasDebounceTimer = null;
     }
-    if (Math.abs(state.a2 - requestedAtlasA2) < 1e-4) return;
+    const a2 = state.a2;
+    if (a2 === requestedAtlasA2) return;
+
+    requestedAtlasA2 = Number.NaN;
+    atlasRemainingRows = 0;
+    atlasWorker.cancel();
+    if (atlasAssetRequest && atlasAssetRequest.a2 !== a2) {
+      atlasAssetRequest.abort.abort();
+      atlasAssetRequest = null;
+    }
+
+    const cached = atlasAssetCache.get(a2);
+    if (cached) {
+      atlasAssetCache.delete(a2);
+      atlasAssetCache.set(a2, cached);
+      requestedAtlasA2 = a2;
+      presentAtlas(cached);
+      return;
+    }
 
     const launch = (): void => {
       if (!isEngineReady()) return;
-      const params = {
-        a2: state.a2,
-        width: ATLAS_WIDTH,
-        height: ATLAS_HEIGHT,
-        kMin: ATLAS_K_MIN,
-        kMax: ATLAS_K_MAX,
-      };
-      requestedAtlasA2 = params.a2;
-      atlasRemainingRows = 0;
-      const fallback = (): void => {
-        if (!isEngineReady()) return;
-        wasm.beginAtlas(params);
-        atlasRemainingRows = ATLAS_HEIGHT;
-      };
-      if (!atlasWorker.render(params, (frame) => {
-        atlasFrame = frame;
-        atlasDirty = true;
-      }, fallback)) fallback();
+      requestedAtlasA2 = a2;
+      const asset = atlasAssetRequest ?? requestAtlasAsset(a2);
+      atlasAssetRequest = asset;
+      void asset.frame.then((frame) => {
+        if (!isEngineReady() || atlasAssetRequest !== asset) return;
+        atlasAssetRequest = null;
+        if (frame) {
+          atlasAssetCache.set(a2, frame);
+          if (atlasAssetCache.size > ATLAS_ASSET_CACHE_SIZE) {
+            const oldest = atlasAssetCache.keys().next();
+            if (!oldest.done) atlasAssetCache.delete(oldest.value);
+          }
+          presentAtlas(frame);
+          return;
+        }
+
+        const params = { ...REFERENCE_ATLAS, a2 };
+        const fallback = (): void => {
+          if (!isEngineReady()) return;
+          wasm.beginAtlas(params);
+          atlasRemainingRows = ATLAS_HEIGHT;
+        };
+        if (!atlasWorker.render(params, presentAtlas, fallback)) fallback();
+      });
     };
 
     if (immediate) {
@@ -731,6 +800,10 @@ async function boot(): Promise<void> {
   }
 
   function renderFieldGuideUI(guideState: FieldGuideState): void {
+    const completion = guideState.items.map((item) => item.completed ? "1" : "0").join("");
+    if (completion === renderedGuideCompletion) return;
+    renderedGuideCompletion = completion;
+
     guideProgressBadge.textContent = `${guideState.completedCount}/${guideState.totalCount}`;
     guideDrawerSummary.textContent = `${guideState.completedCount} / ${guideState.totalCount} discoveries complete`;
     const pct =
@@ -801,90 +874,129 @@ async function boot(): Promise<void> {
     }
   }
 
-  function renderBookmarksUI(): void {
-    const items = dogfoodStore.list();
-    notesCountBadge.textContent = String(items.length);
-    bookmarksList.replaceChildren();
+  interface BookmarkCard {
+    bookmark: DogfoodBookmark;
+    element: HTMLElement;
+    jump: HTMLButtonElement;
+    remove: HTMLButtonElement;
+    labelDetail: string;
+  }
+
+  let bookmarkCards = new Map<string, BookmarkCard>();
+
+  function createBookmarkCard(bookmark: DogfoodBookmark): BookmarkCard {
+    const card = document.createElement("article");
+    card.className = "bookmark-card";
+
+    const top = document.createElement("div");
+    top.className = "bookmark-top";
+
+    const title = document.createElement("h3");
+    title.className = "bookmark-title";
+    title.textContent = bookmark.title;
+
+    const time = document.createElement("span");
+    time.className = "bookmark-time";
+    time.textContent = formatTimestamp(bookmark.createdAt);
+
+    top.append(title, time);
+
+    const summary = document.createElement("p");
+    summary.className = "bookmark-summary";
+    summary.textContent = bookmark.conceptualSummary;
+    card.append(top, summary);
+
+    if (bookmark.note.trim() !== "") {
+      const note = document.createElement("p");
+      note.className = "bookmark-note";
+      note.textContent = bookmark.note;
+      card.append(note);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "bookmark-actions";
+
+    const jump = document.createElement("button");
+    jump.type = "button";
+    jump.className = "secondary-btn";
+    jump.textContent = "Jump";
+
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "danger-ghost-btn";
+    remove.textContent = "Delete";
+
+    const entry: BookmarkCard = { bookmark, element: card, jump, remove, labelDetail: "" };
+    jump.addEventListener("click", () => restoreBookmark(entry.bookmark));
+    remove.addEventListener("click", () => {
+      dogfoodStore.remove(entry.bookmark.id);
+      renderBookmarksUI();
+      showToast("Removed saved moment.");
+    });
+    actions.append(jump, remove);
+    card.append(actions);
+    return entry;
+  }
+
+  function renderBookmarksUI(items = dogfoodStore.list()): void {
+    const count = String(items.length);
+    if (notesCountBadge.textContent !== count) notesCountBadge.textContent = count;
+    if (state.activeDrawer !== "notes") return;
 
     if (items.length === 0) {
+      if (!bookmarkCards.size && bookmarksList.firstElementChild) return;
+      bookmarkCards.clear();
       const empty = document.createElement("p");
       empty.className = "empty-state";
       empty.textContent =
         "No moments saved yet. Click Bookmark on the tapestry or Save Current Moment above to record a finding.";
-      bookmarksList.append(empty);
+      bookmarksList.replaceChildren(empty);
       return;
     }
 
-    items.forEach((bm, index) => {
-      const card = document.createElement("article");
-      card.className = "bookmark-card";
-
-      const top = document.createElement("div");
-      top.className = "bookmark-top";
-
-      const title = document.createElement("h3");
-      title.className = "bookmark-title";
-      title.textContent = bm.title;
-
-      const time = document.createElement("span");
-      time.className = "bookmark-time";
-      time.textContent = formatTimestamp(bm.createdAt);
-
-      top.append(title, time);
-
-      const summary = document.createElement("p");
-      summary.className = "bookmark-summary";
-      summary.textContent = bm.conceptualSummary;
-
-      card.append(top, summary);
-
-      if (bm.note.trim() !== "") {
-        const noteEl = document.createElement("p");
-        noteEl.className = "bookmark-note";
-        noteEl.textContent = bm.note;
-        card.append(noteEl);
+    const updatedCards = new Map<string, BookmarkCard>();
+    items.forEach((bookmark, index) => {
+      const previous = bookmarkCards.get(bookmark.id);
+      const data = previous?.bookmark;
+      const entry = previous && data?.title === bookmark.title &&
+          data.note === bookmark.note && data.createdAt === bookmark.createdAt &&
+          data.conceptualSummary === bookmark.conceptualSummary
+        ? previous
+        : createBookmarkCard(bookmark);
+      entry.bookmark = bookmark;
+      const noteSnippet = bookmark.note.trim().slice(0, 40);
+      const label = `#${index + 1}: ${bookmark.title}${noteSnippet ? ` — ${noteSnippet}` : ""}`;
+      if (entry.labelDetail !== label) {
+        entry.labelDetail = label;
+        entry.jump.setAttribute("aria-label", `Jump — saved moment ${label}`);
+        entry.remove.setAttribute("aria-label", `Delete — saved moment ${label}`);
       }
-
-      const actions = document.createElement("div");
-      actions.className = "bookmark-actions";
-
-      const noteSnippet = bm.note.trim().slice(0, 40);
-      const labelDetail = noteSnippet
-        ? `#${index + 1}: ${bm.title} — ${noteSnippet}`
-        : `#${index + 1}: ${bm.title}`;
-
-      const jumpBtn = document.createElement("button");
-      jumpBtn.type = "button";
-      jumpBtn.className = "secondary-btn";
-      jumpBtn.textContent = "Jump";
-      jumpBtn.setAttribute("aria-label", `Jump — saved moment ${labelDetail}`);
-      jumpBtn.addEventListener("click", () => {
-        restoreBookmark(bm);
-      });
-
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.className = "danger-ghost-btn";
-      delBtn.textContent = "Delete";
-      delBtn.setAttribute("aria-label", `Delete — saved moment ${labelDetail}`);
-      delBtn.addEventListener("click", () => {
-        dogfoodStore.remove(bm.id);
-        renderBookmarksUI();
-        showToast("Removed saved moment.");
-      });
-
-      actions.append(jumpBtn, delBtn);
-      card.append(actions);
-      bookmarksList.append(card);
+      updatedCards.set(bookmark.id, entry);
     });
+
+    if (!bookmarkCards.size) bookmarksList.replaceChildren();
+    for (const [id, entry] of bookmarkCards) {
+      if (updatedCards.get(id) !== entry) entry.element.remove();
+    }
+    let cursor = bookmarksList.firstElementChild;
+    for (const { element } of updatedCards.values()) {
+      if (element === cursor) {
+        cursor = cursor.nextElementSibling;
+      } else {
+        bookmarksList.insertBefore(element, cursor);
+      }
+    }
+    bookmarkCards = updatedCards;
   }
 
-  function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  function getDrawerFocusBounds(container: HTMLElement): [HTMLElement, HTMLElement] | null {
     const selector =
       'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-    return Array.from(container.querySelectorAll<HTMLElement>(selector)).filter(
-      (el) => !el.hidden && el.offsetParent !== null,
-    );
+    const elements = Array.from(container.querySelectorAll<HTMLElement>(selector));
+    const visible = (element: HTMLElement): boolean => !element.hidden && element.offsetParent !== null;
+    const first = elements.find(visible);
+    const last = elements.reverse().find(visible);
+    return first && last ? [first, last] : null;
   }
 
   function setDrawer(
@@ -898,13 +1010,11 @@ async function boot(): Promise<void> {
       }
       if (next === "guide") {
         renderFieldGuideUI(fieldGuide.syncFromStorage());
-      } else {
-        dogfoodStore.syncFromStorage();
-        renderBookmarksUI();
       }
     }
 
     state.activeDrawer = next;
+    if (next === "notes") renderBookmarksUI(dogfoodStore.syncFromStorage());
     drawerGuide.hidden = next !== "guide";
     drawerGuide.setAttribute("aria-modal", next === "guide" ? "true" : "false");
     drawerNotes.hidden = next !== "notes";
@@ -940,10 +1050,19 @@ async function boot(): Promise<void> {
     evaluateGuide: boolean,
   ): void {
     if (!isEngineReady()) return;
+    probeRefreshPending = false;
     currentProbe = wasm.probeColumn(state.probeOmega, state.k, state.a2);
     if (resetTwinWalkers) {
       currentTwin = wasm.resetTwin(state.probeOmega, state.k, state.a2, TWIN_EPS0);
     }
+    updateProbeUI(evaluateGuide);
+  }
+
+  function flushPendingProbe(): void {
+    if (probeRefreshPending) refreshProbeAndUI(true, true);
+  }
+
+  function updateProbeUI(evaluateGuide: boolean): void {
     renderConceptCard();
     syncControlStates();
     overlayDirty = true;
@@ -1099,6 +1218,7 @@ async function boot(): Promise<void> {
   }
 
   function saveMoment(noteText: string): void {
+    flushPendingProbe();
     const desc = describeProbe(currentProbe);
     const pace = describePaceZone(
       currentProbe.omega,
@@ -1276,9 +1396,9 @@ async function boot(): Promise<void> {
       state.isLockedPin = true;
       ensureOmegaVisibleInView(state.probeOmega);
 
-      refreshProbeAndUI(true, true);
+      probeRefreshPending = true;
       if (dragging) {
-        scheduleInteractiveTapestryRender();
+        scheduleInteractiveTapestryRender(true);
       } else {
         scheduleSettledTapestryRender();
         flushUrlHash();
@@ -1319,7 +1439,7 @@ async function boot(): Promise<void> {
 
       panViewByPixels(info.dx, info.dy);
       overlayDirty = true;
-      scheduleInteractiveTapestryRender();
+      scheduleInteractiveTapestryRender(true);
       scheduleUrlHashSync();
     },
     onPinchPan: (cdx, cdy, scale, cx, cy) => {
@@ -1330,8 +1450,9 @@ async function boot(): Promise<void> {
       }
       panViewByPixels(cdx, cdy);
       overlayDirty = true;
+      flushPendingProbe();
       evaluateFieldGuideProgress();
-      scheduleInteractiveTapestryRender();
+      scheduleInteractiveTapestryRender(true);
       scheduleUrlHashSync();
     },
     onWheel: (info: WheelGestureInfo) => {
@@ -1340,8 +1461,9 @@ async function boot(): Promise<void> {
       const spanScale = Math.exp(clamp(info.deltaY * factor, -0.65, 0.65));
       zoomAroundLocalPoint(lx, ly, spanScale);
       overlayDirty = true;
+      flushPendingProbe();
       evaluateFieldGuideProgress();
-      scheduleInteractiveTapestryRender();
+      scheduleInteractiveTapestryRender(false);
       scheduleUrlHashSync();
     },
     onTap: (clientX, clientY) => {
@@ -1440,9 +1562,9 @@ async function boot(): Promise<void> {
     state.hoverOmega = omega;
     overlayDirty = true;
 
-    if (!state.isLockedPin) {
+    if (!state.isLockedPin && state.probeOmega !== omega) {
       state.probeOmega = omega;
-      refreshProbeAndUI(true, true);
+      probeRefreshPending = true;
     }
   });
 
@@ -1454,7 +1576,7 @@ async function boot(): Promise<void> {
 
   // Keyboard direct navigation on Tapestry & 2D Universe Atlas canvases
   tapestryStage.addEventListener("keydown", (ev: KeyboardEvent) => {
-    if (ev.metaKey || ev.ctrlKey || ev.altKey || state.activeDrawer !== null) return;
+    if (ev.target !== tapestryStage || ev.metaKey || ev.ctrlKey || ev.altKey || state.activeDrawer !== null) return;
     if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
       ev.preventDefault();
       const step = ev.shiftKey ? 0.0005 : 0.005;
@@ -1670,8 +1792,8 @@ async function boot(): Promise<void> {
     const nextK = Number(sliderPull.value);
     if (!Number.isFinite(nextK)) return;
     state.k = clamp(nextK, ATLAS_K_MIN, ATLAS_K_MAX);
-    refreshProbeAndUI(true, true);
-    scheduleInteractiveTapestryRender();
+    probeRefreshPending = true;
+    scheduleInteractiveTapestryRender(true);
     scheduleUrlHashSync();
   });
 
@@ -1684,8 +1806,8 @@ async function boot(): Promise<void> {
     const nextA2 = Number(sliderTilt.value);
     if (!Number.isFinite(nextA2)) return;
     state.a2 = clamp(nextA2, -0.45, 0.45);
-    refreshProbeAndUI(true, true);
-    scheduleInteractiveTapestryRender();
+    probeRefreshPending = true;
+    scheduleInteractiveTapestryRender(true);
     startAtlasRender(false);
     scheduleUrlHashSync();
   });
@@ -1705,12 +1827,14 @@ async function boot(): Promise<void> {
 
   btnStepBeat.addEventListener("click", () => {
     if (!isEngineReady()) return;
+    flushPendingProbe();
     currentTwin = wasm.stepTwin(1);
     probesDirty = true;
   });
 
   btnNudgeTwin.addEventListener("click", () => {
     if (!isEngineReady()) return;
+    flushPendingProbe();
     currentTwin = wasm.resetTwin(state.probeOmega, state.k, state.a2, TWIN_EPS0);
     probesDirty = true;
   });
@@ -1773,8 +1897,7 @@ async function boot(): Promise<void> {
       ev.key === BOOKMARKS_STORAGE_KEY ||
       ev.key.startsWith(BOOKMARK_ITEM_PREFIX)
     ) {
-      dogfoodStore.syncFromStorage();
-      renderBookmarksUI();
+      renderBookmarksUI(dogfoodStore.syncFromStorage());
     }
   };
   window.addEventListener("storage", handleStorageSync);
@@ -1784,13 +1907,12 @@ async function boot(): Promise<void> {
     if (state.activeDrawer !== null && ev.key === "Tab") {
       const activeDrawerEl =
         state.activeDrawer === "guide" ? drawerGuide : drawerNotes;
-      const focusables = getFocusableElements(activeDrawerEl);
-      if (focusables.length === 0) {
+      const focusBounds = getDrawerFocusBounds(activeDrawerEl);
+      if (!focusBounds) {
         ev.preventDefault();
         return;
       }
-      const first = focusables[0]!;
-      const last = focusables[focusables.length - 1]!;
+      const [first, last] = focusBounds;
       const activeEl = document.activeElement as HTMLElement | null;
       if (!activeEl || !activeDrawerEl.contains(activeEl)) {
         ev.preventDefault();
@@ -1919,7 +2041,7 @@ async function boot(): Promise<void> {
   syncCanvasSizes(false);
   renderFieldGuideUI(fieldGuide.getState());
   renderBookmarksUI();
-  refreshProbeAndUI(true, false);
+  updateProbeUI(false);
   scheduleSettledTapestryRender();
   startAtlasRender(true);
 
@@ -1937,6 +2059,7 @@ async function boot(): Promise<void> {
     const dtSec = clamp((nowMs - lastFrameMs) / 1000, 0, 0.1);
     lastFrameMs = nowMs;
 
+    flushPendingProbe();
     renderer.tickRefinement(wasm);
     const refinementProgress = renderer.getRefinementProgress();
     if (refinementProgress !== lastRefinementProgress) {
@@ -2016,6 +2139,7 @@ async function boot(): Promise<void> {
       window.cancelAnimationFrame(renderRequestId);
       renderRequestId = null;
     }
+    clearPreviewSettleTimer();
     if (atlasDebounceTimer !== null) {
       window.clearTimeout(atlasDebounceTimer);
       atlasDebounceTimer = null;
@@ -2032,6 +2156,7 @@ async function boot(): Promise<void> {
     resizeObserver.disconnect();
     stageGesture.destroy();
     atlasPanel.destroy();
+    atlasAssetRequest?.abort.abort();
     atlasWorker.destroy();
     renderer.destroy();
     wasm.dispose();

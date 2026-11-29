@@ -1,49 +1,61 @@
-import type { AtlasFrame, AtlasWorkerRequest, AtlasWorkerResponse } from "./atlasWorkerClient";
-import { CircleWasmBridge, type AtlasParams } from "./wasmBridge";
+import type { AtlasWorkerRequest, AtlasWorkerResponse } from "./atlasWorkerClient";
+import { CircleWasmBridge } from "./wasmBridge";
 
-const ROWS_PER_STEP = 8;
-const STEPS_PER_FRAME = 2;
+const ROWS_PER_STEP = 2;
+const steps = new MessageChannel();
+let wasm: CircleWasmBridge | null = null;
+let pending: Extract<AtlasWorkerRequest, { type: "render" }> | null = null;
+let stepQueued = false;
+let started = false;
 
-let engine: Promise<CircleWasmBridge | null> | null = null;
-let latestId = 0;
-
-function send(message: AtlasWorkerResponse, transfer: Transferable[] = []): void {
-  self.postMessage(message, { transfer });
+function queueStep(): void {
+  if (!wasm || !pending || stepQueued) return;
+  stepQueued = true;
+  steps.port2.postMessage(null);
 }
 
-async function render(id: number, params: AtlasParams): Promise<void> {
+function reportError(): void {
+  pending = null;
+  self.postMessage({ type: "error" } satisfies AtlasWorkerResponse);
+}
+
+steps.port1.onmessage = () => {
+  stepQueued = false;
+  if (!wasm || !pending) return;
+
   try {
-    const wasm = await engine;
-    if (id !== latestId) return;
-    if (!wasm) {
-      send({ type: "error", id });
+    if (!started) {
+      wasm.beginAtlasStrip(pending.params, pending.startRow, pending.endRow);
+      started = true;
+    }
+
+    if (wasm.stepAtlas(ROWS_PER_STEP) > 0) {
+      // Yield between short WASM calls so superseding input can replace this strip.
+      queueStep();
       return;
     }
 
-    wasm.beginAtlas(params);
-    for (let step = 1; id === latestId; step++) {
-      const remaining = wasm.stepAtlas(ROWS_PER_STEP);
-      if (remaining === 0 || step % STEPS_PER_FRAME === 0) {
-        const { width, height, doneRows, rgba } = wasm.getAtlasBuffers();
-        const frame: AtlasFrame = { width, height, doneRows, rgba: rgba.slice() };
-        send({ type: "frame", id, frame }, [frame.rgba.buffer]);
-      }
-      if (remaining === 0) return;
-
-      // Let the worker receive a new render request between chunks.
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    }
+    const { id, startRow } = pending;
+    const rgba = wasm.copyAtlasRgba();
+    pending = null;
+    const message = { type: "strip", id, startRow, rgba } satisfies AtlasWorkerResponse;
+    self.postMessage(message, { transfer: [rgba.buffer] });
   } catch {
-    if (id === latestId) send({ type: "error", id });
+    reportError();
   }
-}
+};
 
 self.addEventListener("message", ({ data }: MessageEvent<AtlasWorkerRequest>) => {
   if (data.type === "init") {
-    engine = CircleWasmBridge.fromModule(data.module).catch(() => null);
-    return;
+    void CircleWasmBridge.fromModule(data.module).then((bridge) => {
+      wasm = bridge;
+      queueStep();
+    }, reportError);
+  } else if (data.type === "render") {
+    pending = data;
+    started = false;
+    queueStep();
+  } else {
+    pending = null;
   }
-
-  latestId = data.id;
-  void render(data.id, data.params);
 });

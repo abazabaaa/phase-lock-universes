@@ -39,6 +39,21 @@ interface LandmarkLayoutItem {
   h: number;
 }
 
+interface LandmarkLayoutCache {
+  landmarks: TapestryOverlayOptions["landmarks"];
+  width: number;
+  height: number;
+  omMin: number;
+  omMax: number;
+  items: readonly LandmarkLayoutItem[];
+}
+
+interface ReferenceLayer {
+  element: HTMLDivElement;
+  view: TapestryView | null;
+  split: number | null;
+}
+
 interface TonePalette {
   stroke: string;
   glow: string;
@@ -46,6 +61,7 @@ interface TonePalette {
 }
 
 const OBSIDIAN_BG = "#11100e";
+const NO_LANDMARK_LAYOUTS: readonly LandmarkLayoutItem[] = [];
 
 // Exact mathematical domain of `web/public/reference_tapestry.jpg`
 const REF_OM_MIN = 0.08781;
@@ -235,9 +251,11 @@ export class TapestryRenderer {
 
   // Overlay 2D context
   private overlayCtx: CanvasRenderingContext2D | null = null;
+  private landmarkLayoutCache: LandmarkLayoutCache | null = null;
 
   // Frame retention + progressive refinement state
   private lastPresentedFrame: PresentedFrame | null = null;
+  private displayedViewKey = "";
   private readonly viewTransform = new Float32Array([0, 0, 1, 1]);
   private readonly frameCache = new Map<string, PresentedFrame>();
   private workers: TapestryWorkerPool | null = null;
@@ -249,6 +267,7 @@ export class TapestryRenderer {
 
   // Reference image compare curtain
   private compareImage: HTMLImageElement | null = null;
+  private referenceLayer: ReferenceLayer | null = null;
   private destroyed = false;
 
   constructor(
@@ -459,6 +478,9 @@ export class TapestryRenderer {
     // If gpuCanvas was previously bound to WebGPU, it cannot yield a 2D context;
     // transparently paint the tapestry onto overlayCanvas underneath overlay marks.
     this.fallbackToOverlayCanvas = !this.canvas2dCtx;
+    if (this.fallbackToOverlayCanvas && this.referenceLayer) {
+      this.referenceLayer.element.hidden = true;
+    }
   }
 
   private ensureOffscreenBuffer(width: number, height: number): boolean {
@@ -523,6 +545,20 @@ export class TapestryRenderer {
   }
 
   scheduleRender(wasm: CircleWasmBridge, k: number, a2: number, view: TapestryView): void {
+    this.scheduleTapestry(wasm, k, a2, view, true);
+  }
+
+  schedulePreview(wasm: CircleWasmBridge, k: number, a2: number, view: TapestryView): void {
+    this.scheduleTapestry(wasm, k, a2, view, false);
+  }
+
+  private scheduleTapestry(
+    wasm: CircleWasmBridge,
+    k: number,
+    a2: number,
+    view: TapestryView,
+    refine: boolean,
+  ): void {
     if (this.destroyed || wasm.isDisposed) return;
 
     const isReference = isReferenceTapestry(k, a2, view);
@@ -539,30 +575,36 @@ export class TapestryRenderer {
 
     const cached = (isReference ? this.referenceFrame : null) ?? this.frameCache.get(key);
     if (cached) {
-      if (this.lastPresentedFrame === cached && !this.activeJob) return;
+      if (this.lastPresentedFrame === cached && this.displayedViewKey === key && !this.activeJob) {
+        return;
+      }
       this.workers?.cancel();
       this.completeFrame(key, cached);
       return;
     }
 
-    const job = { key, params };
+    if (!refine && this.activeJob) this.workers?.cancel();
+    const job = refine ? { key, params } : null;
     this.activeJob = job;
     this.refiningOnMain = false;
-    this.refineProgress = 0;
+    this.refineProgress = refine ? 0 : 1;
     if (isReference) this.preloadReference();
 
     const previous = this.lastPresentedFrame;
-    const canReproject = previous?.k === k && previous.a2 === a2;
-    if (canReproject) {
-      this.setViewTransform(previous, view);
-      this.presentStoredFrame();
-    } else if (!isReference) {
-      this.presentPreview(wasm, params);
+    if (this.displayedViewKey !== key) {
+      if (previous?.k === k && previous.a2 === a2 && this.canReproject(previous, view)) {
+        this.displayedViewKey = key;
+        this.setViewTransform(previous, view);
+        this.presentStoredFrame();
+      } else if (!isReference || !refine) {
+        this.presentPreview(wasm, params, key);
+      }
     }
 
+    if (!job) return;
     const startFallback = (): void => {
       if (this.activeJob !== job || this.destroyed || wasm.isDisposed) return;
-      if (isReference && !canReproject) this.presentPreview(wasm, params);
+      if (this.displayedViewKey !== key) this.presentPreview(wasm, params, key);
       wasm.beginTapestry(params);
       this.refiningOnMain = true;
       this.refineProgress = 0;
@@ -579,7 +621,22 @@ export class TapestryRenderer {
     if (!accepted) startFallback();
   }
 
-  private presentPreview(wasm: CircleWasmBridge, params: TapestryParams): void {
+  private canReproject(frame: PresentedFrame, view: TapestryView): boolean {
+    const omSpan = view.omMax - view.omMin;
+    const thSpan = view.thMax - view.thMin;
+    const omOverlap = Math.min(frame.omMax, view.omMax) - Math.max(frame.omMin, view.omMin);
+    const thOverlap = Math.min(frame.thMax, view.thMax) - Math.max(frame.thMin, view.thMin);
+    // Refresh the preview during long pans and deep zooms, before reprojection
+    // exposes a wide empty border or stretches a small patch of the old raster.
+    return (
+      omOverlap >= 0.75 * omSpan &&
+      thOverlap >= 0.75 * thSpan &&
+      frame.omMax - frame.omMin <= 3 * omSpan &&
+      frame.thMax - frame.thMin <= 3 * thSpan
+    );
+  }
+
+  private presentPreview(wasm: CircleWasmBridge, params: TapestryParams, key: string): void {
     const preview = {
       ...params,
       width: clamp(Math.round(this.cssW), 64, PREVIEW_MAX_W),
@@ -588,7 +645,7 @@ export class TapestryRenderer {
       nPlot: PREVIEW_N_PLOT,
     };
     wasm.computeTapestry(preview);
-    this.showFrame({ ...preview, rgba: wasm.copyTapestryRgba() });
+    this.showFrame(key, { ...preview, rgba: wasm.copyTapestryRgba() });
   }
 
   private completeFrame(key: string, frame: PresentedFrame): void {
@@ -603,7 +660,7 @@ export class TapestryRenderer {
         if (!oldest.done) this.frameCache.delete(oldest.value);
       }
     }
-    this.showFrame(frame);
+    this.showFrame(key, frame);
   }
 
   /** Keep rendering on browsers where dedicated workers are unavailable. */
@@ -633,6 +690,9 @@ export class TapestryRenderer {
   }
 
   setCompareImage(img: HTMLImageElement | null): void {
+    if (this.compareImage === img) return;
+    this.referenceLayer?.element.remove();
+    this.referenceLayer = null;
     this.compareImage = img;
   }
 
@@ -750,7 +810,8 @@ export class TapestryRenderer {
     ]);
   }
 
-  private showFrame(frame: PresentedFrame): void {
+  private showFrame(key: string, frame: PresentedFrame): void {
+    this.displayedViewKey = key;
     this.lastPresentedFrame = frame;
     this.setViewTransform(frame, frame);
     this.presentStoredFrame();
@@ -907,13 +968,21 @@ export class TapestryRenderer {
     return label.length * 6.3;
   }
 
-  private computeLandmarkLayouts(opts: TapestryOverlayOptions): LandmarkLayoutItem[] {
+  private getLandmarkLayouts(opts: TapestryOverlayOptions): readonly LandmarkLayoutItem[] {
     if (!opts.showLandmarks || opts.landmarks.length === 0) {
-      return [];
+      return NO_LANDMARK_LAYOUTS;
     }
     const w = this.cssW;
     const h = this.cssH;
     const { omMin, omMax } = opts.view;
+    const cached = this.landmarkLayoutCache;
+    if (
+      cached?.landmarks === opts.landmarks &&
+      cached.width === w && cached.height === h &&
+      cached.omMin === omMin && cached.omMax === omMax
+    ) {
+      return cached.items;
+    }
 
     const visible = opts.landmarks
       .filter((lm) => lm.omega >= omMin && lm.omega <= omMax)
@@ -922,10 +991,6 @@ export class TapestryRenderer {
         anchorX: this.omegaToX(lm.omega, opts.view),
       }))
       .sort((a, b) => a.anchorX - b.anchorX);
-
-    if (visible.length === 0) {
-      return [];
-    }
 
     const baseY = h < 300 ? 38 : 48;
     const pillH = 22;
@@ -992,6 +1057,7 @@ export class TapestryRenderer {
       }
     }
 
+    this.landmarkLayoutCache = { landmarks: opts.landmarks, width: w, height: h, omMin, omMax, items };
     return items;
   }
 
@@ -1000,7 +1066,7 @@ export class TapestryRenderer {
     ly: number,
     opts: TapestryOverlayOptions,
   ): string | null {
-    const items = this.computeLandmarkLayouts(opts);
+    const items = this.getLandmarkLayouts(opts);
     if (items.length === 0) {
       return null;
     }
@@ -1061,8 +1127,9 @@ export class TapestryRenderer {
     }
 
     // 1. Reference Split-Compare Curtain
+    const referenceComposited = this.updateReferenceLayer(opts);
     if (opts.compareSplit !== null) {
-      this.drawCompareCurtain(ctx, opts, w, h);
+      this.drawCompareCurtain(ctx, opts, w, h, referenceComposited);
     }
 
     // 2. Subtle Hover Ghost Hairline
@@ -1089,17 +1156,71 @@ export class TapestryRenderer {
     ctx.restore();
   }
 
+  private updateReferenceLayer(opts: TapestryOverlayOptions): boolean {
+    let layer = this.referenceLayer;
+    if (opts.compareSplit === null || this.fallbackToOverlayCanvas) {
+      if (layer && !layer.element.hidden) layer.element.hidden = true;
+      return false;
+    }
+
+    const image = this.compareImage;
+    const parent = this.overlayCanvas.parentElement;
+    const split = clamp(opts.compareSplit, 0, 1);
+    if (
+      !(split * this.cssW > 0.5) ||
+      !image?.complete || !image.naturalWidth || !image.naturalHeight ||
+      !parent || parent !== this.gpuCanvas.parentElement
+    ) {
+      if (layer && !layer.element.hidden) layer.element.hidden = true;
+      return false;
+    }
+
+    if (!layer) {
+      if (!globalThis.CSS?.supports("clip-path", "inset(0 50% 0 0)")) return false;
+      const element = this.overlayCanvas.ownerDocument.createElement("div");
+      element.className = "stage-reference-layer";
+      element.setAttribute("aria-hidden", "true");
+      image.alt = "";
+      image.draggable = false;
+      element.append(image);
+      parent.insertBefore(element, this.overlayCanvas);
+      layer = { element, view: null, split: null };
+      this.referenceLayer = layer;
+    }
+
+    const { omMin, omMax, thMin, thMax } = opts.view;
+    const view = layer.view;
+    if (view?.omMin !== omMin || view.omMax !== omMax || view.thMin !== thMin || view.thMax !== thMax) {
+      const omSpan = omMax - omMin;
+      const thSpan = thMax - thMin;
+      const x = (REF_OM_MIN - omMin) / omSpan;
+      const y = (thMax - REF_TH_MAX) / thSpan;
+      const width = (REF_OM_MAX - REF_OM_MIN) / omSpan;
+      const height = (REF_TH_MAX - REF_TH_MIN) / thSpan;
+      image.style.transform = `translate(${x * 100}%, ${y * 100}%) scale(${width}, ${height})`;
+      layer.view = { omMin, omMax, thMin, thMax };
+    }
+    if (layer.split !== split) {
+      layer.element.style.clipPath = `inset(0 ${(1 - split) * 100}% 0 0)`;
+      layer.split = split;
+    }
+    if (layer.element.hidden) layer.element.hidden = false;
+    return true;
+  }
+
   private drawCompareCurtain(
     ctx: CanvasRenderingContext2D,
     opts: TapestryOverlayOptions,
     w: number,
     h: number,
+    referenceComposited: boolean,
   ): void {
     const splitFrac = clamp(opts.compareSplit ?? 0.5, 0, 1);
     const splitX = splitFrac * w;
 
-    // Clipped reference image aligned to its exact mathematical domain
+    // Keep the clipped Canvas2D path for surfaces that cannot use a separate reference layer.
     if (
+      !referenceComposited &&
       this.compareImage &&
       this.compareImage.complete &&
       this.compareImage.naturalWidth > 0 &&
@@ -1358,7 +1479,7 @@ export class TapestryRenderer {
     opts: TapestryOverlayOptions,
     w: number,
   ): void {
-    const items = this.computeLandmarkLayouts(opts);
+    const items = this.getLandmarkLayouts(opts);
     if (items.length === 0) {
       return;
     }
@@ -1576,6 +1697,8 @@ export class TapestryRenderer {
   destroy(): void {
     this.destroyed = true;
     this.referenceAbort?.abort();
+    this.referenceLayer?.element.remove();
+    this.referenceLayer = null;
     this.workers?.destroy();
     this.gpuDevice?.destroy();
     this.releaseWebGpuHandles();
@@ -1584,6 +1707,7 @@ export class TapestryRenderer {
     this.offscreenCanvas = null;
     this.offscreenCtx = null;
     this.uploadedCanvasFrame = null;
+    this.landmarkLayoutCache = null;
     this.frameCache.clear();
     this.referenceFrame = null;
     this.activeJob = null;

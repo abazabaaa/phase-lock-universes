@@ -367,18 +367,12 @@ impl Default for TapestryConfig {
     }
 }
 
-const MAX_TAPESTRY_PERIOD: usize = 32;
+const MAX_ORBIT_PERIOD: usize = 32;
 
-fn settle_tapestry_orbit(
-    mut theta: f64,
-    omega: f64,
-    k: f64,
-    a2: f64,
-    mut remaining: usize,
-) -> (f64, usize) {
+fn settle_orbit(mut theta: f64, omega: f64, k: f64, a2: f64, mut remaining: usize) -> (f64, usize) {
     while remaining > 0 {
         let anchor = theta.to_bits();
-        let probe_len = remaining.min(MAX_TAPESTRY_PERIOD);
+        let probe_len = remaining.min(MAX_ORBIT_PERIOD);
         for period in 1..=probe_len {
             theta = step(theta, omega, k, a2);
             if theta.to_bits() == anchor && theta.is_finite() {
@@ -391,51 +385,40 @@ fn settle_tapestry_orbit(
             }
         }
         remaining -= probe_len;
-
-        // Let a potentially converging orbit settle before probing again.
-        let settle_len = remaining.min(3 * MAX_TAPESTRY_PERIOD);
-        for _ in 0..settle_len {
-            theta = step(theta, omega, k, a2);
-        }
-        remaining -= settle_len;
     }
     (theta, 0)
 }
 
 #[derive(Clone, Copy, Default)]
-struct TapestryOrbitSample {
+struct OrbitSample {
     theta: f64,
     log_slope: f64,
     delta: f64,
 }
 
 #[inline]
-fn tapestry_orbit_sample(theta: f64, omega: f64, k: f64, a2: f64) -> TapestryOrbitSample {
+fn orbit_sample(theta: f64, omega: f64, k: f64, a2: f64) -> OrbitSample {
     let log_slope = deriv(theta, k, a2).abs().max(1e-12).ln();
     let delta = step_delta(theta, omega, k, a2);
-    TapestryOrbitSample {
+    OrbitSample {
         theta: wrap_phase(theta + delta),
         log_slope,
         delta,
     }
 }
 
-fn summarize_tapestry_cycle(
+fn sample_exact_cycle<const TAIL: usize>(
     mut theta: f64,
     omega: f64,
     k: f64,
     a2: f64,
     period: usize,
     n_plot: usize,
-) -> Option<IcSummary> {
-    if period == 0 {
-        return None;
-    }
-
-    let mut samples = [TapestryOrbitSample::default(); MAX_TAPESTRY_PERIOD];
+) -> (f64, f64, [f64; TAIL]) {
+    let mut samples = [OrbitSample::default(); MAX_ORBIT_PERIOD];
     let cycle = &mut samples[..period];
     for sample in &mut *cycle {
-        *sample = tapestry_orbit_sample(theta, omega, k, a2);
+        *sample = orbit_sample(theta, omega, k, a2);
         theta = sample.theta;
     }
 
@@ -453,22 +436,66 @@ fn summarize_tapestry_cycle(
         delta_sum += sample.delta;
     }
 
-    let lyap = lyap_sum / n_plot as f64;
+    let mut tail = [0.0; TAIL];
+    let tail_start = n_plot - TAIL;
+    for (i, theta) in tail.iter_mut().enumerate() {
+        *theta = cycle[(tail_start + i) % period].theta;
+    }
+    (lyap_sum / n_plot as f64, delta_sum / n_plot as f64, tail)
+}
+
+#[inline]
+fn sample_orbit<const TAIL: usize>(
+    mut theta: f64,
+    omega: f64,
+    k: f64,
+    a2: f64,
+    exact_period: usize,
+    n_plot: usize,
+) -> (f64, f64, [f64; TAIL]) {
+    if exact_period > 0 {
+        return sample_exact_cycle(theta, omega, k, a2, exact_period, n_plot);
+    }
+
+    let mut lyap_sum = 0.0;
+    let mut delta_sum = 0.0;
+    let mut tail = [0.0; TAIL];
+    let tail_start = n_plot - TAIL;
+    for t in 0..n_plot {
+        let sample = orbit_sample(theta, omega, k, a2);
+        lyap_sum += sample.log_slope;
+        delta_sum += sample.delta;
+        theta = sample.theta;
+        if t >= tail_start {
+            tail[t - tail_start] = theta;
+        }
+    }
+    (lyap_sum / n_plot as f64, delta_sum / n_plot as f64, tail)
+}
+
+fn summarize_tapestry_cycle(
+    theta: f64,
+    omega: f64,
+    k: f64,
+    a2: f64,
+    period: usize,
+    n_plot: usize,
+) -> Option<IcSummary> {
+    if period == 0 {
+        return None;
+    }
+
+    let (lyap, winding, tail) = sample_exact_cycle(theta, omega, k, a2, period, n_plot);
     if lyap > CHAOS_LYAP_THRESHOLD {
         // An unstable exact cycle can still be classified as chaotic and need
         // the original density histogram, so use the regular sampling loop.
         return None;
     }
 
-    let mut tail = [0.0; 64];
-    let tail_start = n_plot - tail.len();
-    for (i, theta) in tail.iter_mut().enumerate() {
-        *theta = cycle[(tail_start + i) % period].theta;
-    }
     Some(IcSummary {
         lyap,
-        winding: delta_sum / n_plot as f64,
-        period: detect_period(&tail, MAX_TAPESTRY_PERIOD, 2e-5),
+        winding,
+        period: detect_period(&tail, MAX_ORBIT_PERIOD, 2e-5),
         chaotic: false,
         tail,
     })
@@ -626,7 +653,7 @@ impl TapestryState {
         let mut summaries: Vec<IcSummary> = Vec::with_capacity(self.ics.len());
 
         for ic_idx in 0..self.ics.len() {
-            let (th, exact_period) = settle_tapestry_orbit(self.ics[ic_idx], omega, k, a2, n_trans);
+            let (th, exact_period) = settle_orbit(self.ics[ic_idx], omega, k, a2, n_trans);
             let summary = summarize_tapestry_cycle(th, omega, k, a2, exact_period, n_plot)
                 .unwrap_or_else(|| self.sample_orbit_histogram(th, omega, y_scale));
 
@@ -759,7 +786,7 @@ impl TapestryState {
         let tail_start = n_plot - tail.len();
 
         for t in 0..n_plot {
-            let sample = tapestry_orbit_sample(theta, omega, k, a2);
+            let sample = orbit_sample(theta, omega, k, a2);
             lyap_sum += sample.log_slope;
             delta_sum += sample.delta;
             theta = sample.theta;
@@ -783,7 +810,7 @@ impl TapestryState {
         let period = if chaotic {
             0
         } else {
-            detect_period(&tail, MAX_TAPESTRY_PERIOD, 2e-5)
+            detect_period(&tail, MAX_ORBIT_PERIOD, 2e-5)
         };
         IcSummary {
             lyap,
@@ -825,6 +852,8 @@ pub struct AtlasState {
     pub lyap: Vec<f32>,
     pub winding_den: Vec<i32>,
     pub period: Vec<i32>,
+    full_height: usize,
+    start_row: usize,
 }
 
 impl Default for AtlasState {
@@ -842,27 +871,39 @@ impl AtlasState {
             lyap: Vec::new(),
             winding_den: Vec::new(),
             period: Vec::new(),
+            full_height: 0,
+            start_row: 0,
         }
     }
 
     pub fn begin_atlas(&mut self, a2: f64, width: usize, height: usize, k_min: f64, k_max: f64) {
-        let w = width.max(1);
-        let h = height.max(1);
-        let (lo, hi) = if (k_max - k_min).abs() < 1e-12 {
-            (0.0, 3.2)
-        } else {
-            (k_min, k_max)
-        };
-        self.config = AtlasConfig {
+        let config = AtlasConfig {
             a2,
-            width: w,
-            height: h,
-            k_min: lo,
-            k_max: hi,
+            width,
+            height,
+            k_min,
+            k_max,
         };
+        self.begin_atlas_strip(config, 0, height.max(1));
+    }
+
+    /// Render a half-open range of rows on the full configuration's K grid.
+    /// Buffer height, telemetry length, and row progress are strip-local.
+    pub fn begin_atlas_strip(&mut self, mut config: AtlasConfig, start_row: usize, end_row: usize) {
+        let full_height = config.height.max(1);
+        let start_row = start_row.min(full_height);
+        config.height = end_row.min(full_height).saturating_sub(start_row);
+        config.width = config.width.max(1);
+        if (config.k_max - config.k_min).abs() < 1e-12 {
+            config.k_min = 0.0;
+            config.k_max = 3.2;
+        }
+        self.config = config;
+        self.full_height = full_height;
+        self.start_row = start_row;
         self.next_row = 0;
 
-        let cells = w * h;
+        let cells = config.width * config.height;
         self.rgba.resize(cells * 4, 0);
         for chunk in self.rgba.chunks_exact_mut(4) {
             chunk[0] = BG_RGB[0];
@@ -901,9 +942,10 @@ impl AtlasState {
     fn render_row(&mut self, y: usize) {
         let cfg = self.config;
         let w = cfg.width;
-        let h = cfg.height;
+        let h = self.full_height;
+        let global_row = self.start_row + y;
         let k = if h > 1 {
-            cfg.k_max - ((y as f64) / ((h - 1) as f64)) * (cfg.k_max - cfg.k_min)
+            cfg.k_max - ((global_row as f64) / ((h - 1) as f64)) * (cfg.k_max - cfg.k_min)
         } else {
             0.5 * (cfg.k_min + cfg.k_max)
         };
@@ -919,7 +961,7 @@ impl AtlasState {
         // Check subtle gold hairline proximity at K = 1.0.
         let gold_blend = if cfg.k_min <= 1.0 && 1.0 <= cfg.k_max && h > 1 {
             let y_crit = (cfg.k_max - 1.0) / (cfg.k_max - cfg.k_min) * ((h - 1) as f64);
-            let dy = (y as f64 - y_crit).abs();
+            let dy = (global_row as f64 - y_crit).abs();
             if dy < 0.85 {
                 0.48 * (1.0 - dy / 0.85)
             } else {
@@ -946,28 +988,9 @@ impl AtlasState {
             let mut any_chaos = false;
 
             for &ic in &ics {
-                let mut th = ic;
-                for _ in 0..N_TRANS {
-                    th = step(th, omega, k, a2);
-                }
-                let mut lyap_sum = 0.0_f64;
-                let mut delta_sum = 0.0_f64;
-                let mut tail = [0.0_f64; 48];
-                let tail_start = N_PLOT - 48;
-
-                for t in 0..N_PLOT {
-                    let slope = deriv(th, k, a2).abs();
-                    lyap_sum += slope.max(1e-12).ln();
-                    let d = step_delta(th, omega, k, a2);
-                    delta_sum += d;
-                    th = (th + d).rem_euclid(1.0);
-                    if t >= tail_start {
-                        tail[t - tail_start] = th;
-                    }
-                }
-
-                let lyap_i = lyap_sum / (N_PLOT as f64);
-                let winding_i = delta_sum / (N_PLOT as f64);
+                let (theta, exact_period) = settle_orbit(ic, omega, k, a2, N_TRANS);
+                let (lyap_i, winding_i, tail) =
+                    sample_orbit::<48>(theta, omega, k, a2, exact_period, N_PLOT);
                 let chaotic_i = lyap_i > ATLAS_CHAOS_THRESH;
 
                 if chaotic_i {
@@ -1080,16 +1103,9 @@ fn quick_is_chaotic(omega: f64, k: f64, a2: f64, ics: &[f64]) -> bool {
     const N_TRANS: usize = 600;
     const N_PLOT: usize = 600;
     for &ic in ics {
-        let mut th = ic;
-        for _ in 0..N_TRANS {
-            th = step(th, omega, k, a2);
-        }
-        let mut lyap_sum = 0.0_f64;
-        for _ in 0..N_PLOT {
-            lyap_sum += deriv(th, k, a2).abs().max(1e-12).ln();
-            th = step(th, omega, k, a2);
-        }
-        if (lyap_sum / (N_PLOT as f64)) > CHAOS_LYAP_THRESHOLD {
+        let (theta, exact_period) = settle_orbit(ic, omega, k, a2, N_TRANS);
+        let (lyap, _, _) = sample_orbit::<0>(theta, omega, k, a2, exact_period, N_PLOT);
+        if lyap > CHAOS_LYAP_THRESHOLD {
             return true;
         }
     }
@@ -1110,37 +1126,15 @@ pub fn probe_column(omega: f64, k: f64, a2: f64) -> ProbeResult {
     let mut orbit_buffers: Vec<Vec<f32>> = Vec::with_capacity(ics.len());
 
     for &ic in &ics {
-        let mut th = ic;
-        for _ in 0..N_TRANS {
-            th = step(th, omega, k, a2);
-        }
-        let mut lyap_sum = 0.0_f64;
-        let mut delta_sum = 0.0_f64;
-        let mut tail = [0.0_f64; 64];
-        let mut orbit_pts = Vec::with_capacity(PROBE_ORBIT_SAMPLES);
-        let tail_start = N_PLOT - 64;
-        let orbit_start = N_PLOT - PROBE_ORBIT_SAMPLES;
-
-        for t in 0..N_PLOT {
-            lyap_sum += deriv(th, k, a2).abs().max(1e-12).ln();
-            let d = step_delta(th, omega, k, a2);
-            delta_sum += d;
-            th = (th + d).rem_euclid(1.0);
-            if t >= tail_start {
-                tail[t - tail_start] = th;
-            }
-            if t >= orbit_start {
-                orbit_pts.push(th as f32);
-            }
-        }
-
-        let lyap_i = lyap_sum / (N_PLOT as f64);
-        let winding_i = delta_sum / (N_PLOT as f64);
+        let (theta, exact_period) = settle_orbit(ic, omega, k, a2, N_TRANS);
+        let (lyap_i, winding_i, orbit) =
+            sample_orbit::<PROBE_ORBIT_SAMPLES>(theta, omega, k, a2, exact_period, N_PLOT);
+        let tail: [f64; 64] = orbit[(PROBE_ORBIT_SAMPLES - 64)..].try_into().unwrap();
         let chaotic_i = lyap_i > CHAOS_LYAP_THRESHOLD;
         let period_i = if chaotic_i {
             0
         } else {
-            detect_period(&tail, 32, 2e-5)
+            detect_period(&tail, MAX_ORBIT_PERIOD, 2e-5)
         };
 
         summaries.push(IcSummary {
@@ -1150,7 +1144,7 @@ pub fn probe_column(omega: f64, k: f64, a2: f64) -> ProbeResult {
             chaotic: chaotic_i,
             tail,
         });
-        orbit_buffers.push(orbit_pts);
+        orbit_buffers.push(orbit.into_iter().map(|theta| theta as f32).collect());
     }
 
     let bistable = is_bistable(&summaries);
@@ -1531,7 +1525,7 @@ mod tests {
             for _ in 0..N_TRANS {
                 sequential = step(sequential, omega, k, 0.0);
             }
-            let (phase, exact_period) = settle_tapestry_orbit(0.0, omega, k, 0.0, N_TRANS);
+            let (phase, exact_period) = settle_orbit(0.0, omega, k, 0.0, N_TRANS);
             assert_eq!(exact_period, period);
             assert_eq!(phase.to_bits(), sequential.to_bits());
 
@@ -1546,7 +1540,7 @@ mod tests {
             );
         }
 
-        let (phase, period) = settle_tapestry_orbit(0.0, 0.0, 3.0, 0.0, N_TRANS);
+        let (phase, period) = settle_orbit(0.0, 0.0, 3.0, 0.0, N_TRANS);
         assert_eq!(period, 1);
         assert!(summarize_tapestry_cycle(phase, 0.0, 3.0, 0.0, period, N_PLOT).is_none());
     }

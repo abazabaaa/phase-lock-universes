@@ -28,6 +28,7 @@ export class FoldingCurvePanel {
   private cssW = 0;
   private cssH = 0;
   private dpr = 1;
+  private lastRender: { probe: ProbeTelemetry; twin: TwinSnapshot; mathLens: boolean } | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -49,6 +50,7 @@ export class FoldingCurvePanel {
     this.cssW = w;
     this.cssH = h;
     this.dpr = dpr;
+    this.lastRender = null;
     this.canvas.width = Math.max(1, Math.round(w * dpr));
     this.canvas.height = Math.max(1, Math.round(h * dpr));
   }
@@ -66,6 +68,13 @@ export class FoldingCurvePanel {
         this.canvas.clientWidth || 180,
         this.canvas.clientHeight || 190,
       );
+    }
+
+    // The engine returns new snapshots when the simulation changes. The chart
+    // can keep its pixels while other panels animate between those updates.
+    const previous = this.lastRender;
+    if (previous?.probe === probe && previous.twin === twin && previous.mathLens === mathLens) {
+      return;
     }
 
     const w = this.cssW;
@@ -318,14 +327,22 @@ export class FoldingCurvePanel {
     ctx.textBaseline = "middle";
 
     // Bottom horizontal axis caption
-    const bottomLabel = mathLens ? "θₙ" : "Now";
-    ctx.fillText(bottomLabel, px + side * 0.5, py + side + (mathLens ? 10 : 9));
+    const midX = px + side * 0.5;
+    if (mathLens) {
+      this.drawPhaseLabel(ctx, "n", midX, py + side + 10);
+    } else {
+      ctx.fillText("Now", midX, py + side + 9);
+    }
 
     // Left vertical axis caption (rotated -90°)
     ctx.save();
     ctx.translate(mathLens ? px - 15 : px - 10, py + side * 0.5);
     ctx.rotate(-Math.PI * 0.5);
-    ctx.fillText(mathLens ? "θₙ₊₁" : "Next", 0, 0);
+    if (mathLens) {
+      this.drawPhaseLabel(ctx, "n+1", 0, 0);
+    } else {
+      ctx.fillText("Next", 0, 0);
+    }
     ctx.restore();
 
     if (mathLens) {
@@ -361,6 +378,22 @@ export class FoldingCurvePanel {
       ctx.fillText("Cyan: Trail", w * 0.5, h - 6);
     }
 
+    ctx.restore();
+    this.lastRender = { probe, twin, mathLens };
+  }
+
+  private drawPhaseLabel(ctx: CanvasRenderingContext2D, index: string, x: number, y: number): void {
+    // Position the index directly. Common monospaced fonts lack the Unicode
+    // subscript n, making its first font fallback block the canvas draw.
+    ctx.save();
+    ctx.textAlign = "left";
+    const axisFont = ctx.font;
+    const phaseWidth = ctx.measureText("θ").width;
+    ctx.font = `500 7px ${MONO_FONT}`;
+    const startX = x - (phaseWidth + ctx.measureText(index).width) * 0.5;
+    ctx.fillText(index, startX + phaseWidth, y + 2);
+    ctx.font = axisFont;
+    ctx.fillText("θ", startX, y);
     ctx.restore();
   }
 

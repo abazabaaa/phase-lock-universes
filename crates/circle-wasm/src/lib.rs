@@ -5,8 +5,8 @@
 //! pointers into WASM linear memory.
 
 use circle_core::{
-    deriv, min_derivative, probe_column as core_probe_column, step, AtlasState, ProbeResult,
-    TapestryConfig, TapestryState, TwinCircleStepper,
+    deriv, min_derivative, probe_column as core_probe_column, step, AtlasConfig, AtlasState,
+    ProbeResult, TapestryConfig, TapestryState, TwinCircleStepper,
 };
 
 /// Opaque engine state allocated on the WASM heap via `engine_create`.
@@ -336,6 +336,35 @@ pub unsafe extern "C" fn atlas_begin(
         .begin_atlas(a2, width as usize, height as usize, k_min, k_max);
 }
 
+/// Start a strip in `[start_row, end_row)` on the full-height K grid.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn atlas_begin_strip(
+    handle: *mut EngineHandle,
+    a2: f64,
+    width: u32,
+    height: u32,
+    k_min: f64,
+    k_max: f64,
+    start_row: u32,
+    end_row: u32,
+) {
+    if handle.is_null() {
+        return;
+    }
+    (*handle).atlas.begin_atlas_strip(
+        AtlasConfig {
+            a2,
+            width: width as usize,
+            height: height as usize,
+            k_min,
+            k_max,
+        },
+        start_row as usize,
+        end_row as usize,
+    );
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn atlas_step(handle: *mut EngineHandle, max_rows: u32) -> u32 {
     if handle.is_null() {
@@ -552,6 +581,39 @@ pub unsafe extern "C" fn twin_cobweb_b_len(handle: *const EngineHandle) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atlas_strips_match_the_full_k_grid() {
+        unsafe {
+            let full = engine_create();
+            let strip = engine_create();
+            let (width, height) = (39, 31);
+            atlas_compute(full, -0.24, width, height, 0.0, 3.0);
+            let full_atlas = &(*full).atlas;
+
+            // At this scale K=1 lies on global row 20. Rendering it as a
+            // one-row strip exercises global mapping and gold-line shading.
+            for (start, end) in [(0, 20), (20, 21), (21, 24), (24, height)] {
+                atlas_begin_strip(strip, -0.24, width, height, 0.0, 3.0, start, end);
+                assert_eq!(atlas_width(strip), width);
+                assert_eq!(atlas_height(strip), end - start);
+                assert_eq!(atlas_step(strip, 0), end - start);
+                while atlas_step(strip, 7) > 0 {}
+                assert_eq!(atlas_done_rows(strip), end - start);
+
+                let strip_atlas = &(*strip).atlas;
+                let first = (start * width) as usize;
+                let last = (end * width) as usize;
+                assert_eq!(strip_atlas.rgba, full_atlas.rgba[first * 4..last * 4]);
+                assert_eq!(strip_atlas.lyap, full_atlas.lyap[first..last]);
+                assert_eq!(strip_atlas.period, full_atlas.period[first..last]);
+                assert_eq!(strip_atlas.winding_den, full_atlas.winding_den[first..last]);
+            }
+
+            engine_destroy(strip);
+            engine_destroy(full);
+        }
+    }
 
     #[test]
     fn tapestry_strips_match_the_full_omega_grid() {

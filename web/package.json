@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "sync-wasm": "cargo build --manifest-path ../Cargo.toml -p circle-wasm --target wasm32-unknown-unknown --release && mkdir -p public/wasm && cp ../target/wasm32-unknown-unknown/release/circle_wasm.wasm public/wasm/circle_wasm.wasm",
-    "sync-reference": "node scripts/generate-reference-tapestry.mjs",
+    "sync-reference": "node scripts/generate-reference-rasters.mjs",
     "dev": "pnpm run sync-wasm && pnpm run sync-reference && vite",
     "typecheck": "tsc --noEmit",
     "test": "pnpm run sync-wasm && vitest run",
