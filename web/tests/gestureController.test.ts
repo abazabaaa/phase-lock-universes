@@ -865,6 +865,20 @@ describe("TapestryRenderer coordinate mapping, landmark hit-testing, and progres
     renderer.destroy();
   });
 
+  it("keeps the selected point under a pinch midpoint that moves while zooming", () => {
+    const renderer = new TapestryRenderer(makeMockCanvas(1000, 600), makeMockCanvas(1000, 600));
+    const view: TapestryView = { omMin: 0.2, omMax: 0.8, thMin: 0.2, thMax: 0.8 };
+    const start = { lx: 320, ly: 270 };
+    const destination = { lx: 465, ly: 340 };
+    const anchor = renderer.screenToCoords(start.lx, start.ly, view);
+    const next = renderer.zoomViewAround(view, start.lx, start.ly, 0.4, 0.0005, 0.0005, destination);
+    const point = renderer.coordsToScreen(anchor.omega, anchor.theta, next);
+
+    expect(point.lx).toBeCloseTo(destination.lx, 9);
+    expect(point.ly).toBeCloseTo(destination.ly, 9);
+    renderer.destroy();
+  });
+
   it("ignores refinement ticks safely after WASM disposal without throwing", async () => {
     const wasmPath = resolve(process.cwd(), "public/wasm/circle_wasm.wasm");
     const wasm = await CircleWasmBridge.fromBytes(readFileSync(wasmPath));

@@ -529,7 +529,7 @@ async function boot(): Promise<void> {
     tapestryMotion = mode;
     previewSettleTimer = window.setTimeout(() => {
       previewSettleTimer = null;
-      scheduleSettledTapestryRender();
+      scheduleSettledTapestryRender(mode === "pinch");
     }, PREVIEW_SETTLE_MS);
     if (renderRequestId !== null) return;
     renderRequestId = window.requestAnimationFrame(() => {
@@ -546,7 +546,7 @@ async function boot(): Promise<void> {
     previewSettleTimer = null;
   }
 
-  function scheduleSettledTapestryRender(): void {
+  function scheduleSettledTapestryRender(followPinch = false): void {
     if (!isEngineReady()) return;
     clearPreviewSettleTimer();
     if (renderRequestId !== null) {
@@ -554,7 +554,7 @@ async function boot(): Promise<void> {
       renderRequestId = null;
     }
     flushPendingProbe();
-    renderer.scheduleRender(wasm, state.k, state.a2, state.view);
+    renderer.scheduleRender(wasm, state.k, state.a2, state.view, followPinch);
     overlayDirty = true;
     updateLiveStatusPill();
   }
@@ -1355,7 +1355,12 @@ async function boot(): Promise<void> {
     return true;
   }
 
-  function zoomAroundLocalPoint(lx: number, ly: number, spanScale: number): void {
+  function zoomAroundLocalPoint(
+    lx: number,
+    ly: number,
+    spanScale: number,
+    destination?: { lx: number; ly: number },
+  ): void {
     state.view = renderer.zoomViewAround(
       state.view,
       lx,
@@ -1363,16 +1368,20 @@ async function boot(): Promise<void> {
       spanScale,
       getBaseOmSpan() / MAX_ZOOM,
       1.0 / MAX_ZOOM,
+      destination,
     );
   }
 
-  function clientToStageLocal(clientX: number, clientY: number): {
+  function clientToStageLocal(
+    clientX: number,
+    clientY: number,
+    rect = overlayCanvas.getBoundingClientRect(),
+  ): {
     lx: number;
     ly: number;
   } {
     // Measure directly from overlayCanvas (excluding .tapestry-stage's 1px border!)
     // and normalize into TapestryRenderer's exact CSS coordinate space so deep zoom has zero drift.
-    const rect = overlayCanvas.getBoundingClientRect();
     const { width: cssW, height: cssH } = renderer.getCssSize();
     const scaleX = rect.width > 0 ? cssW / rect.width : 1;
     const scaleY = rect.height > 0 ? cssH / rect.height : 1;
@@ -1439,15 +1448,15 @@ async function boot(): Promise<void> {
     },
     onPinchPan: (cdx, cdy, scale, cx, cy) => {
       draggingCompareDivider = false;
-      const { lx, ly } = clientToStageLocal(cx, cy);
-      if (Number.isFinite(scale) && scale > 0.1 && scale < 10) {
-        zoomAroundLocalPoint(lx, ly, 1 / scale);
-      }
-      panViewByPixels(cdx, cdy);
+      const rect = overlayCanvas.getBoundingClientRect();
+      const previous = clientToStageLocal(cx - cdx, cy - cdy, rect);
+      const current = clientToStageLocal(cx, cy, rect);
+      const spanScale = Number.isFinite(scale) && scale > 0.1 && scale < 10 ? 1 / scale : 1;
+      zoomAroundLocalPoint(previous.lx, previous.ly, spanScale, current);
       overlayDirty = true;
       flushPendingProbe();
       evaluateFieldGuideProgress();
-      scheduleInteractiveTapestryRender("navigation");
+      scheduleInteractiveTapestryRender("pinch");
       scheduleUrlHashSync();
     },
     onWheel: (info: WheelGestureInfo) => {
@@ -1458,7 +1467,7 @@ async function boot(): Promise<void> {
       overlayDirty = true;
       flushPendingProbe();
       evaluateFieldGuideProgress();
-      scheduleInteractiveTapestryRender("navigation");
+      scheduleInteractiveTapestryRender(info.isPinch ? "pinch" : "navigation");
       scheduleUrlHashSync();
     },
     onTap: (clientX, clientY) => {
@@ -1517,7 +1526,7 @@ async function boot(): Promise<void> {
         flushUrlHash();
         return;
       }
-      scheduleSettledTapestryRender();
+      scheduleSettledTapestryRender(tapestryMotion === "pinch");
       flushUrlHash();
     },
   });

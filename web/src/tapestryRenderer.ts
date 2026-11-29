@@ -9,7 +9,7 @@ export interface TapestryView {
   thMax: number;
 }
 
-export type TapestryMotion = "navigation" | "parameters";
+export type TapestryMotion = "navigation" | "pinch" | "parameters";
 
 export interface TapestryOverlayOptions {
   view: TapestryView;
@@ -554,12 +554,18 @@ export class TapestryRenderer {
     }
   }
 
-  scheduleRender(wasm: CircleWasmBridge, k: number, a2: number, view: TapestryView): void {
+  scheduleRender(
+    wasm: CircleWasmBridge,
+    k: number,
+    a2: number,
+    view: TapestryView,
+    followPinch = false,
+  ): void {
     if (this.destroyed || wasm.isDisposed) return;
     this.latestMotion = null;
     const target = this.renderTarget(k, a2, view);
     if (this.presentCached(target)) return;
-    this.presentForTarget(wasm, target);
+    this.presentForTarget(wasm, target, followPinch);
     this.startExact(wasm, target);
   }
 
@@ -574,7 +580,7 @@ export class TapestryRenderer {
     const target = this.renderTarget(k, a2, view);
     this.latestMotion = { target, mode };
     if (this.presentCached(target)) return;
-    this.presentForTarget(wasm, target);
+    this.presentForTarget(wasm, target, mode === "pinch");
     const presented = this.lastPresentedFrame;
     if (mode === "parameters" && !this.activeJob && presented && renderKey(presented) === target.key) return;
 
@@ -613,11 +619,15 @@ export class TapestryRenderer {
     return true;
   }
 
-  private presentForTarget(wasm: CircleWasmBridge, { key, params }: RenderTarget): void {
+  private presentForTarget(
+    wasm: CircleWasmBridge,
+    { key, params }: RenderTarget,
+    followPinch = false,
+  ): void {
     if (this.displayedViewKey === key) return;
     if (key === renderKey(REFERENCE_TAPESTRY)) this.preloadReference();
 
-    const source = this.findProjectionSource(params);
+    const source = this.findProjectionSource(params, followPinch);
     if (source) {
       this.showFrame(key, source, params);
     } else if (!this.lastPresentedFrame && key !== renderKey(REFERENCE_TAPESTRY)) {
@@ -625,16 +635,19 @@ export class TapestryRenderer {
     }
   }
 
-  private findProjectionSource(target: TapestryParams): PresentedFrame | null {
+  private findProjectionSource(target: TapestryParams, followPinch: boolean): PresentedFrame | null {
     const previous = this.lastPresentedFrame;
-    const previousDetail = this.projectedDetail(previous, target);
+    // Pinch geometry follows the current input while the workers render more detail.
+    const minCoverage = followPinch ? 0 : MIN_REPROJECTED_COVERAGE;
+    const minDetail = followPinch ? 0 : MIN_REPROJECTED_DETAIL;
+    const previousDetail = this.projectedDetail(previous, target, minCoverage);
     if (previousDetail >= MIN_MOTION_DETAIL) return previous;
 
     // A wider cached view can cover a zoom-out or a newly exposed part of a pan.
-    let best = previousDetail >= MIN_REPROJECTED_DETAIL ? previous : null;
-    let bestDetail = Math.max(MIN_REPROJECTED_DETAIL, previousDetail);
+    let best = previousDetail >= minDetail ? previous : null;
+    let bestDetail = Math.max(minDetail, previousDetail);
     for (const frame of [this.referenceFrame, ...this.frameCache.values()]) {
-      const detail = this.projectedDetail(frame, target);
+      const detail = this.projectedDetail(frame, target, minCoverage);
       if (detail > bestDetail) {
         best = frame;
         bestDetail = detail;
@@ -698,9 +711,11 @@ export class TapestryRenderer {
           this.showFrame(key, frame);
         } else {
           const view = latest.target.params;
-          const detail = this.projectedDetail(frame, view);
-          if (detail >= MIN_REPROJECTED_DETAIL &&
-              detail >= this.projectedDetail(this.lastPresentedFrame, view)) {
+          const pinch = latest.mode === "pinch";
+          const minCoverage = pinch ? 0 : MIN_REPROJECTED_COVERAGE;
+          const detail = this.projectedDetail(frame, view, minCoverage);
+          if (detail > 0 && detail >= (pinch ? 0 : MIN_REPROJECTED_DETAIL) &&
+              detail >= this.projectedDetail(this.lastPresentedFrame, view, minCoverage)) {
             this.showFrame(latest.target.key, frame, view);
           }
         }
@@ -716,14 +731,18 @@ export class TapestryRenderer {
     if (!accepted) failed();
   }
 
-  private projectedDetail(frame: PresentedFrame | null, target: TapestryParams): number {
+  private projectedDetail(
+    frame: PresentedFrame | null,
+    target: TapestryParams,
+    minCoverage = MIN_REPROJECTED_COVERAGE,
+  ): number {
     if (!frame || frame.k !== target.k || frame.a2 !== target.a2) return 0;
     const omSpan = target.omMax - target.omMin;
     const thSpan = target.thMax - target.thMin;
     const omOverlap = Math.min(frame.omMax, target.omMax) - Math.max(frame.omMin, target.omMin);
     const thOverlap = Math.min(frame.thMax, target.thMax) - Math.max(frame.thMin, target.thMin);
     const coverage = Math.max(0, omOverlap / omSpan) * Math.max(0, thOverlap / thSpan);
-    if (coverage < MIN_REPROJECTED_COVERAGE) return 0;
+    if (coverage < minCoverage) return 0;
     const omDetail = frame.width * omSpan / ((frame.omMax - frame.omMin) * target.width);
     const thDetail = frame.height * thSpan / ((frame.thMax - frame.thMin) * target.height);
     return coverage * Math.min(1, omDetail, thDetail);
@@ -835,12 +854,15 @@ export class TapestryRenderer {
     spanScale: number,
     minOmSpan: number,
     minThSpan: number,
+    destination?: { lx: number; ly: number },
   ): TapestryView {
     const w = Math.max(1, this.cssW);
     const h = Math.max(1, this.cssH);
     const fx = clamp(lx / w, 0, 1);
     const fy = clamp(ly / h, 0, 1);
     const anchor = this.screenToCoords(fx * w, fy * h, view);
+    const toX = destination ? clamp(destination.lx / w, 0, 1) : fx;
+    const toY = destination ? clamp(destination.ly / h, 0, 1) : fy;
 
     const omSpan = Math.max(1e-12, view.omMax - view.omMin);
     const thSpan = Math.max(1e-12, view.thMax - view.thMin);
@@ -848,7 +870,7 @@ export class TapestryRenderer {
     const newOmSpan = clamp(omSpan * spanScale, Math.max(1e-12, minOmSpan), 1.0);
     const newThSpan = clamp(thSpan * spanScale, Math.max(1e-12, minThSpan), 1.0);
 
-    let newOmMin = anchor.omega - fx * newOmSpan;
+    let newOmMin = anchor.omega - toX * newOmSpan;
     let newOmMax = newOmMin + newOmSpan;
     if (newOmMin < 0) {
       newOmMin = 0;
@@ -858,7 +880,7 @@ export class TapestryRenderer {
       newOmMin = 1 - newOmSpan;
     }
 
-    let newThMax = anchor.theta + fy * newThSpan;
+    let newThMax = anchor.theta + toY * newThSpan;
     let newThMin = newThMax - newThSpan;
     if (newThMin < 0) {
       newThMin = 0;
