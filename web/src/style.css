@@ -63,7 +63,8 @@ body {
 }
 
 button,
-input {
+input,
+select {
   font: inherit;
   color: inherit;
 }
@@ -127,6 +128,10 @@ button {
   letter-spacing: -0.015em;
   color: var(--ink-primary);
   white-space: nowrap;
+}
+
+.compact-presets {
+  display: none;
 }
 
 .preset-strip {
@@ -272,6 +277,7 @@ button {
   flex: 1 1 auto;
   display: flex;
   flex-direction: column;
+  gap: 6px;
   min-height: 360px;
   min-width: 0;
   width: 100%;
@@ -341,18 +347,31 @@ button {
 }
 
 .stage-hud-top {
-  position: absolute;
-  inset: 10px 10px auto 10px;
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  pointer-events: none;
-  z-index: 4;
+  gap: 4px 8px;
+}
+
+.stage-feedback {
+  display: grid;
+  flex: 1 1 245px;
+  min-width: 0;
+  min-height: 34px;
+  align-items: center;
+}
+
+.stage-feedback > * {
+  grid-area: 1 / 1;
+}
+
+.stage-feedback:has(.toast-banner:not([hidden])) .stage-pill {
+  visibility: hidden;
 }
 
 .stage-pill {
+  justify-self: start;
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -439,19 +458,15 @@ button {
 }
 
 .compare-bar {
-  position: absolute;
-  top: 48px;
-  right: 10px;
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 8px;
-  padding: 5px 11px;
-  border-radius: var(--radius-pill);
+  align-self: flex-end;
+  max-width: 100%;
+  padding: 4px 10px;
   border: 1px solid rgba(232, 184, 91, 0.48);
-  background: rgba(17, 16, 14, 0.9);
-  backdrop-filter: blur(8px);
-  z-index: 5;
-  max-width: calc(100% - 20px);
+  border-radius: var(--radius-pill);
+  background: var(--bg-card);
 }
 
 .compare-label,
@@ -469,27 +484,23 @@ button {
 }
 
 .compare-slider {
+  min-width: 0;
   width: 120px;
   accent-color: var(--accent-gold);
 }
 
 .toast-banner {
-  position: absolute;
-  left: 50%;
-  bottom: 34px;
-  transform: translateX(-50%);
-  padding: 7px 14px;
-  border-radius: var(--radius-pill);
-  border: 1px solid rgba(232, 184, 91, 0.55);
-  background: rgba(23, 21, 19, 0.95);
-  color: var(--ink-primary);
-  font-size: 12.5px;
-  font-weight: 500;
-  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.5);
-  z-index: 6;
-  pointer-events: none;
-  max-width: calc(100% - 24px);
-  text-align: center;
+  min-width: 0;
+  max-height: 2.6em;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  padding-inline-start: 9px;
+  border-inline-start: 2px solid var(--accent-gold);
+  color: var(--accent-gold-ink);
+  font-size: 12px;
+  line-height: 1.3;
 }
 
 /* ================= Direct Control Dock ================= */
@@ -512,6 +523,7 @@ button {
 }
 
 .slider-group {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -621,6 +633,16 @@ button {
   width: 100%;
 }
 
+.tilted-scale .neutral-preset {
+  display: none;
+}
+
+@container (max-width: 460px) {
+  .slider-scale-proportional .neutral-preset {
+    display: none;
+  }
+}
+
 .slider-scale-proportional .scale-mark {
   position: absolute;
   top: 4px;
@@ -639,10 +661,12 @@ button {
   background: rgba(186, 179, 168, 0.42);
 }
 
+#pull-scale-start[hidden] ~ #pull-scale-critical,
 .slider-scale-proportional .scale-mark-start {
   transform: translateX(0);
 }
 
+#pull-scale-start[hidden] ~ #pull-scale-critical::before,
 .slider-scale-proportional .scale-mark-start::before {
   left: 1px;
 }
@@ -1367,33 +1391,15 @@ button {
   }
 }
 
-@media (max-width: 900px) {
-  .tapestry-viewport-shell {
-    gap: 7px;
-  }
-
-  /* Flow quick-action toolbar cleanly ABOVE the canvas so waypoint pins are never obscured */
-  .stage-hud-top {
-    position: static;
-    inset: auto;
-    pointer-events: auto;
-    align-items: center;
-    gap: 6px 8px;
-  }
-
-  .stage-actions-right {
-    justify-content: flex-start;
-  }
-
-  .compare-bar {
-    top: 10px;
-    right: 10px;
-  }
-}
-
 @media (max-width: 640px) {
   .top-bar {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
     padding: 8px 10px;
+  }
+
+  .top-utilities {
+    grid-column: 1 / -1;
   }
 
   .brand-title {
@@ -1424,11 +1430,27 @@ button {
     gap: 12px;
   }
 
-  .compare-bar {
-    top: auto;
-    bottom: 32px;
-    right: 50%;
-    transform: translateX(50%);
+  .preset-strip {
+    display: none;
+  }
+
+  .compact-presets {
+    display: block;
+    justify-self: end;
+    min-width: 0;
+    max-width: 100%;
+    min-height: 32px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    padding: 2px 5px;
+    color: var(--ink-primary);
+    background: var(--bg-card-alt);
+    color-scheme: dark;
+    font-size: 12px;
+  }
+
+  .stage-actions-right {
+    justify-content: flex-start;
   }
 
   .hud-btn {

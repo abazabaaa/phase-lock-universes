@@ -23,6 +23,7 @@ import {
   TAPESTRY_LANDMARKS,
   UNIVERSE_PRESETS,
   computeMinSlope,
+  criticalPullForTilt,
   describeMathLens,
   describePaceZone,
   describeProbe,
@@ -234,6 +235,15 @@ describe("Zero-jargon conceptual ontology guardrail", () => {
 });
 
 describe("Conceptual ontology stages, pace zones, probes, presets, and landmarks", () => {
+  it("places the Critical Edge at the onset of folding across the tilt slider", () => {
+    for (const tilt of [-0.45, -0.25, -1 / 6, -0.15, 0, 0.12, 0.45]) {
+      const edge = criticalPullForTilt(tilt);
+      expect(computeMinSlope(edge, tilt)).toBeCloseTo(0, 12);
+      expect(computeMinSlope(edge - K_STEP, tilt)).toBeGreaterThan(0);
+      expect(computeMinSlope(edge + K_STEP, tilt)).toBeLessThan(0);
+    }
+  });
+
   it("classifies Pull Strength into all 5 named conceptual stages and respects tilt-aware folding", () => {
     expect(describePullStage(0.0).label).toBe("Free Coasting");
     expect(describePullStage(0.0).tone).toBe("cyan");

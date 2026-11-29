@@ -16,8 +16,12 @@ function pendingRaster() {
 
 function setup() {
   const shown: number[] = [];
-  const atlas = createAtlasScrubber("/app/", frame => shown.push(frame.rgba[0]!));
-  return { atlas, shown };
+  const tilts: number[] = [];
+  const atlas = createAtlasScrubber("/app/", (frame, tilt) => {
+    shown.push(frame.rgba[0]!);
+    tilts.push(tilt);
+  });
+  return { atlas, shown, tilts };
 }
 
 describe("fine Atlas slider preview", () => {
@@ -41,7 +45,7 @@ describe("fine Atlas slider preview", () => {
   });
 
   it("presents only the near anchor, then fills in the held position without another input", async () => {
-    const { atlas, shown } = setup();
+    const { atlas, shown, tilts } = setup();
     load.mockResolvedValueOnce(raster(20));
     await atlas.exact(0.29);
     const upper = pendingRaster();
@@ -51,6 +55,7 @@ describe("fine Atlas slider preview", () => {
     upper(raster(100));
     await setImmediate();
     expect(shown).toEqual([20, 84]);
+    expect(tilts).toEqual([0.29, 0.298]);
     expect((await atlas.exact(0.30))?.rgba).toEqual(raster(100));
     expect(await atlas.exact(0.298)).toBeNull();
     expect(load).toHaveBeenCalledTimes(2);

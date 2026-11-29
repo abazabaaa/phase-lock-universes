@@ -150,6 +150,7 @@ export class UniverseAtlasPanel {
     kMax: number,
     mathLens: boolean,
     pulsePhase: number,
+    criticalPull = 1,
   ): void {
     const ctx = this.ctx;
     if (!ctx) return;
@@ -177,7 +178,7 @@ export class UniverseAtlasPanel {
     this.plotRect = plot;
 
     const pulse =
-      0.5 + 0.5 * Math.sin(Number.isFinite(pulsePhase) ? pulsePhase : 0);
+      0.5 + 0.5 * Math.sin((Number.isFinite(pulsePhase) ? pulsePhase : 0) * TWO_PI);
 
     ctx.save();
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
@@ -240,9 +241,9 @@ export class UniverseAtlasPanel {
     const ySlice = kToY(clampedK);
     const xProbe = omToX(clampedOm);
 
-    // 3. Subtle dashed horizontal Critical Edge hairline at K = 1.0
-    if (safeMin <= 1.0 && 1.0 <= safeMax) {
-      const yCrit = kToY(1.0);
+    // Fold onset for the tilt represented by the displayed Atlas raster.
+    if (safeMin <= criticalPull && criticalPull <= safeMax) {
+      const yCrit = kToY(criticalPull);
       ctx.save();
       ctx.strokeStyle = "rgba(232, 184, 91, 0.62)";
       ctx.lineWidth = 1;
@@ -254,7 +255,7 @@ export class UniverseAtlasPanel {
       ctx.restore();
 
       // Label with obsidian backdrop pill; flips below hairline if slice bar is right on top of it
-      const critLabel = mathLens ? "K = 1.0" : "Critical Edge";
+      const critLabel = mathLens ? `K ≈ ${criticalPull.toFixed(3)}` : "Critical Edge";
       ctx.font = `600 9.5px ${mathLens ? MONO_FONT : SANS_FONT}`;
       const labelW = ctx.measureText(critLabel).width + 10;
       const labelH = 14;

@@ -103,7 +103,7 @@ export class BeatClockPanel {
     const w = this.cssW;
     const h = this.cssH;
     const pulse =
-      0.5 + 0.5 * Math.sin(Number.isFinite(pulsePhase) ? pulsePhase : 0);
+      0.5 + 0.5 * Math.sin((Number.isFinite(pulsePhase) ? pulsePhase : 0) * TWO_PI);
 
     ctx.save();
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);

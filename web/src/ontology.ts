@@ -195,6 +195,15 @@ export function computeMinSlope(k: number, a2 = 0): number {
   return minVal;
 }
 
+/** Pull at which the return curve first has a horizontal tangent for this tilt. */
+export function criticalPullForTilt(a2: number): number {
+  const tilt = sanitizeFinite(a2);
+  if (Math.abs(tilt) >= 0.5) return 0;
+  // At onset the minimum used by computeMinSlope is at cos(2πθ) = 1
+  // for tilt >= -1/6. For stronger back lean it is at the interior vertex.
+  return tilt >= -1 / 6 ? 1 - 2 * tilt : Math.sqrt(-16 * tilt * (1 + 2 * tilt));
+}
+
 function isNeutralCoastingForce(k: number, a2: number): boolean {
   return (
     Math.abs(sanitizeFinite(k, 0)) < ZERO_FORCE_EPS &&

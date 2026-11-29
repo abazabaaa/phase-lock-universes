@@ -28,6 +28,7 @@ import {
   K_STEP,
   TAPESTRY_LANDMARKS,
   UNIVERSE_PRESETS,
+  criticalPullForTilt,
   describeMathLens,
   describePaceZone,
   describeProbe,
@@ -274,6 +275,10 @@ async function boot(): Promise<void> {
   const presetButtons = Array.from(
     document.querySelectorAll<HTMLButtonElement>(".preset-pill[data-preset-id]"),
   );
+  const compactPresets = requireEl<HTMLSelectElement>("compact-presets");
+  for (const btn of presetButtons) {
+    compactPresets.add(new Option(btn.textContent?.trim(), btn.dataset.presetId));
+  }
   const landmarkButtons = Array.from(
     document.querySelectorAll<HTMLButtonElement>(".landmark-chip[data-landmark-id]"),
   );
@@ -301,6 +306,9 @@ async function boot(): Promise<void> {
 
   const sliderPull = requireEl<HTMLInputElement>("slider-pull");
   const sliderTilt = requireEl<HTMLInputElement>("slider-tilt");
+  const pullScale = requireEl<HTMLDivElement>("pull-scale");
+  const pullScaleStart = requireEl<HTMLSpanElement>("pull-scale-start");
+  const pullScaleCritical = requireEl<HTMLSpanElement>("pull-scale-critical");
   const pullStageBadge = requireEl<HTMLSpanElement>("pull-stage-badge");
   const pullMathValue = requireEl<HTMLSpanElement>("pull-math-value");
   const tiltStageBadge = requireEl<HTMLSpanElement>("tilt-stage-badge");
@@ -354,6 +362,7 @@ async function boot(): Promise<void> {
   let toastTimer: number | null = null;
   function showToast(message: string, durationMs = 2600): void {
     toastBanner.textContent = message;
+    toastBanner.title = message;
     toastBanner.hidden = false;
     if (toastTimer !== null) {
       window.clearTimeout(toastTimer);
@@ -436,6 +445,7 @@ async function boot(): Promise<void> {
   let probesDirty = true;
   let atlasDirty = true;
   let atlasFrame: AtlasFrame | null = null;
+  let atlasCriticalPull = criticalPullForTilt(state.a2);
   let atlasRemainingRows = 0;
   let requestedAtlasA2 = Number.NaN;
   let lastExactAtlas: { a2: number; frame: AtlasFrame } | null = null;
@@ -575,14 +585,15 @@ async function boot(): Promise<void> {
     updateLiveStatusPill();
   }
 
-  function presentAtlas(frame: AtlasFrame): void {
+  function presentAtlas(frame: AtlasFrame, tilt: number): void {
     atlasFrame = frame;
+    atlasCriticalPull = criticalPullForTilt(tilt);
     atlasDirty = true;
   }
 
   function presentExactAtlas(frame: AtlasFrame): void {
     if (frame.doneRows === frame.height) lastExactAtlas = { a2: requestedAtlasA2, frame };
-    presentAtlas(frame);
+    presentAtlas(frame, requestedAtlasA2);
   }
 
   /** Stop the Atlas render in flight, keeping an asset download for `keepA2`. */
@@ -604,7 +615,7 @@ async function boot(): Promise<void> {
     cancelAtlasRender(a2);
     requestedAtlasA2 = a2;
     if (lastExactAtlas?.a2 === a2) {
-      presentAtlas(lastExactAtlas.frame);
+      presentAtlas(lastExactAtlas.frame, a2);
       return;
     }
     const revision = atlasRevision;
@@ -649,6 +660,7 @@ async function boot(): Promise<void> {
   function syncControlStates(): void {
     state.universeId = matchPresetId(state.k, state.a2);
 
+    compactPresets.value = state.universeId;
     // Preset pills
     for (const btn of presetButtons) {
       const isMatch = btn.dataset.presetId === state.universeId;
@@ -658,6 +670,12 @@ async function boot(): Promise<void> {
     // Sliders & conceptual badges (tilt-aware!)
     sliderPull.value = String(state.k);
     sliderTilt.value = String(state.a2);
+    const critical = criticalPullForTilt(state.a2);
+    pullScale.classList.toggle("tilted-scale", state.a2 !== 0);
+    pullScaleStart.textContent = state.a2 === 0 ? "Free" : "Min";
+    pullScaleStart.hidden = critical / ATLAS_K_MAX < 0.12;
+    pullScaleCritical.style.left = `${(100 * critical) / ATLAS_K_MAX}%`;
+
 
     const pullStage = describePullStage(
       state.k,
@@ -671,13 +689,8 @@ async function boot(): Promise<void> {
     tiltStageBadge.textContent = tiltInfo.label;
     tiltStageBadge.dataset.tone = tiltInfo.tone;
 
-    // Math Lens readouts (strictly hidden when Math Lens is off)
-    pullMathValue.hidden = !state.mathLens;
-    tiltMathValue.hidden = !state.mathLens;
-    if (state.mathLens) {
-      pullMathValue.textContent = `K = ${formatFixed(state.k, K_DIGITS)}`;
-      tiltMathValue.textContent = `a₂ = ${formatSigned(state.a2, A2_DIGITS)}`;
-    }
+    pullMathValue.textContent = (state.mathLens ? "K = " : "") + formatFixed(state.k, K_DIGITS);
+    tiltMathValue.textContent = (state.mathLens ? "a₂ = " : "") + formatSigned(state.a2, A2_DIGITS);
 
     // Landmark dock visibility, active highlight & aria-pressed
     const showLandmarks = isNearReferenceUniverse(state.k, state.a2);
@@ -997,7 +1010,10 @@ async function boot(): Promise<void> {
     const prev = state.activeDrawer;
     if (next !== null) {
       if (prev === null) {
-        lastDrawerOpener = next === "guide" ? btnFieldGuide : btnFieldNotes;
+        const focused = document.activeElement;
+        lastDrawerOpener = focused instanceof HTMLElement && appShell.contains(focused)
+          ? focused
+          : next === "guide" ? btnFieldGuide : btnFieldNotes;
       }
       if (next === "guide") {
         renderFieldGuideUI(fieldGuide.syncFromStorage());
@@ -1635,6 +1651,10 @@ async function boot(): Promise<void> {
   });
 
   // Top bar & preset controls
+  compactPresets.addEventListener("change", () => {
+    const preset = getUniversePreset(compactPresets.value);
+    if (preset) applyUniversePreset(preset, true);
+  });
   for (const btn of presetButtons) {
     btn.addEventListener("click", () => {
       const preset = getUniversePreset(btn.dataset.presetId ?? "");
@@ -1970,6 +1990,8 @@ async function boot(): Promise<void> {
     }
 
     if (isTypingTarget) return;
+    const key = ev.key.toLowerCase();
+    if (state.activeDrawer !== null && key !== "g" && key !== "n") return;
 
     if (ev.code === "Space") {
       if (target instanceof HTMLButtonElement) return;
@@ -1980,7 +2002,6 @@ async function boot(): Promise<void> {
       return;
     }
 
-    const key = ev.key.toLowerCase();
     if (key === "m") {
       ev.preventDefault();
       state.mathLens = !state.mathLens;
@@ -2005,6 +2026,7 @@ async function boot(): Promise<void> {
   // Responsive canvas sizing via ResizeObserver
   let lastStageW = 0;
   let lastStageH = 0;
+  let lastPixelRatio = 0;
 
   function syncCanvasSizes(triggerTapestryRender: boolean): void {
     if (!isEngineReady()) return;
@@ -2017,7 +2039,8 @@ async function boot(): Promise<void> {
       1,
       stageRect.height > 1 ? stageRect.height : tapestryStage.clientHeight,
     );
-    if (Math.abs(sW - lastStageW) > 0.25 || Math.abs(sH - lastStageH) > 0.25) {
+    if (Math.abs(sW - lastStageW) > 0.25 || Math.abs(sH - lastStageH) > 0.25 || lastPixelRatio !== window.devicePixelRatio) {
+      lastPixelRatio = window.devicePixelRatio;
       lastStageW = sW;
       lastStageH = sH;
       renderer.resize(sW, sH);
@@ -2027,19 +2050,19 @@ async function boot(): Promise<void> {
       }
     }
 
-    const aRect = atlasCanvas.parentElement?.getBoundingClientRect();
+    const aRect = atlasCanvas.getBoundingClientRect();
     if (aRect && aRect.width > 1 && aRect.height > 1) {
       atlasPanel.resize(Math.round(aRect.width), Math.round(aRect.height));
       atlasDirty = true;
     }
 
-    const bRect = beatClockCanvas.parentElement?.getBoundingClientRect();
+    const bRect = beatClockCanvas.getBoundingClientRect();
     if (bRect && bRect.width > 1 && bRect.height > 1) {
       beatClock.resize(Math.round(bRect.width), Math.round(bRect.height));
       probesDirty = true;
     }
 
-    const fRect = foldingCurveCanvas.parentElement?.getBoundingClientRect();
+    const fRect = foldingCurveCanvas.getBoundingClientRect();
     if (fRect && fRect.width > 1 && fRect.height > 1) {
       foldingCurve.resize(Math.round(fRect.width), Math.round(fRect.height));
       probesDirty = true;
@@ -2080,6 +2103,8 @@ async function boot(): Promise<void> {
     const dtSec = clamp((nowMs - lastFrameMs) / 1000, 0, 0.1);
     lastFrameMs = nowMs;
 
+    // Moving between displays can change DPR without resizing any CSS box.
+    if (window.devicePixelRatio !== lastPixelRatio) syncCanvasSizes(true);
     flushPendingProbe();
     renderer.tickRefinement(wasm);
     const refinementProgress = renderer.getRefinementProgress();
@@ -2141,6 +2166,7 @@ async function boot(): Promise<void> {
         ATLAS_K_MAX,
         state.mathLens,
         pulsePhase,
+        atlasCriticalPull,
       );
       atlasDirty = false;
     }

@@ -41,7 +41,7 @@ export async function loadReferenceAtlas(
 }
 
 /** Preview and release share decoded anchors and in-flight requests. */
-export function createAtlasScrubber(assetBase: string, present: (frame: AtlasFrame) => void) {
+export function createAtlasScrubber(assetBase: string, present: (frame: AtlasFrame, tilt: number) => void) {
   const cache = new Map<number, AtlasFrame>();
   const missing = new Set<number>();
   const loads = new Map<number, { abort: AbortController; frame: Promise<AtlasFrame | null> }>();
@@ -85,19 +85,20 @@ export function createAtlasScrubber(assetBase: string, present: (frame: AtlasFra
     const upper = cached(Math.ceil(step));
     if (lower && upper) {
       if (lower === upper) {
-        present(lower);
+        present(lower, low / tiltScale);
       } else {
         const rgba = new Uint8ClampedArray(lower.rgba.length);
         const fraction = step - low;
         for (let i = 0; i < rgba.length; i++) {
           rgba[i] = lower.rgba[i]! + (upper.rgba[i]! - lower.rgba[i]!) * fraction;
         }
-        present({ ...lower, rgba });
+        present({ ...lower, rgba }, step / tiltScale);
       }
       return true;
     }
-    const nearest = step - low <= 0.5 ? lower : upper;
-    if (nearest) present(nearest);
+    const nearLower = step - low <= 0.5;
+    const nearest = nearLower ? lower : upper;
+    if (nearest) present(nearest, (nearLower ? low : Math.ceil(step)) / tiltScale);
     return !!nearest;
   }
 
