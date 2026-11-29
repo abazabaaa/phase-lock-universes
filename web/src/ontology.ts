@@ -780,7 +780,7 @@ export function describeMathLens(sample: ProbeSample): MathLensSheet {
   } else {
     kRegime = "critical, K = 1";
   }
-  const kLabel = `K = ${formatFixed(sample.k, 3)} (${kRegime})`;
+  const kLabel = `K = ${formatFixed(sample.k, 4)} (${kRegime})`;
 
   const a2Label = hasTilt
     ? `a2 = ${formatSigned(sample.a2, 3)} (2nd-harmonic double-pulse wave shaping)`

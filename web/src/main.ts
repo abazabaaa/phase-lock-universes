@@ -37,7 +37,7 @@ import {
 import { BeatClockPanel } from "./panels/beatClockPanel";
 import { FoldingCurvePanel } from "./panels/foldingCurvePanel";
 import { UniverseAtlasPanel } from "./panels/universeAtlasPanel";
-import { loadReferenceAtlas, REFERENCE_ATLAS } from "./referenceAtlas";
+import { createAtlasScrubber, loadReferenceAtlas, REFERENCE_ATLAS } from "./referenceAtlas";
 import { isReferenceTapestry } from "./referenceTapestry";
 import {
   TapestryRenderer,
@@ -64,7 +64,6 @@ const ATLAS_FALLBACK_ROWS_PER_FRAME = 2;
 const MAX_ZOOM = 2000;
 const TWIN_EPS0 = 1e-4;
 const BEAT_STEP_INTERVAL_SEC = 0.145;
-const ATLAS_DEBOUNCE_MS = 32;
 const PREVIEW_SETTLE_MS = 48;
 const HASH_SYNC_DEBOUNCE_MS = 180;
 
@@ -122,7 +121,7 @@ function requireEl<T extends HTMLElement>(id: string): T {
 
 function matchPresetId(k: number, a2: number): SimUniverseId {
   for (const preset of UNIVERSE_PRESETS) {
-    if (Math.abs(k - preset.k) < 0.0026 && Math.abs(a2 - preset.a2) < 0.005) {
+    if (Math.abs(k - preset.k) < 0.00025 && Math.abs(a2 - preset.a2) < 0.0005) {
       return preset.id;
     }
   }
@@ -403,6 +402,7 @@ async function boot(): Promise<void> {
 
   renderer.setWorkers(new TapestryWorkerPool(module));
   const atlasWorker = new AtlasWorkerClient(module);
+  const atlasScrubber = createAtlasScrubber(assetBase);
   const activeBackend = await backendReady;
   updateBackendBadge(activeBackend);
 
@@ -444,7 +444,11 @@ async function boot(): Promise<void> {
   let previewSettleTimer: number | null = null;
   let tapestryMotion: TapestryMotion = "navigation";
   let probeRefreshPending = false;
-  let atlasDebounceTimer: number | null = null;
+  const sliderPointers = new Set<number>();
+  let sliderNeedsSettle = false;
+  let tiltNeedsSettle = false;
+  let tiltPreviewDirty = false;
+  let sliderAtlasTarget: number | null = null;
   let hashDebounceTimer: number | null = null;
   let draggingCompareDivider = false;
   let isDisposed = false;
@@ -527,10 +531,22 @@ async function boot(): Promise<void> {
     if (!isEngineReady()) return;
     clearPreviewSettleTimer();
     tapestryMotion = mode;
-    previewSettleTimer = window.setTimeout(() => {
-      previewSettleTimer = null;
-      scheduleSettledTapestryRender(mode === "pinch");
-    }, PREVIEW_SETTLE_MS);
+    if (mode !== "slider" || !sliderPointers.size) {
+      previewSettleTimer = window.setTimeout(() => {
+        previewSettleTimer = null;
+        if (mode === "slider") settleSliders();
+        else scheduleSettledTapestryRender(mode === "pinch");
+      }, PREVIEW_SETTLE_MS);
+    }
+    if (mode === "slider") {
+      if (renderRequestId !== null) {
+        window.cancelAnimationFrame(renderRequestId);
+        renderRequestId = null;
+      }
+      // Workers already keep only the latest pending slider value. Start before the next paint.
+      renderer.scheduleMotion(wasm, state.k, state.a2, state.view, mode);
+      return;
+    }
     if (renderRequestId !== null) return;
     renderRequestId = window.requestAnimationFrame(() => {
       renderRequestId = null;
@@ -564,12 +580,8 @@ async function boot(): Promise<void> {
     atlasDirty = true;
   }
 
-  function startAtlasRender(immediate: boolean): void {
+  function startAtlasRender(): void {
     if (!isEngineReady()) return;
-    if (atlasDebounceTimer !== null) {
-      window.clearTimeout(atlasDebounceTimer);
-      atlasDebounceTimer = null;
-    }
     const a2 = state.a2;
     if (a2 === requestedAtlasA2) return;
 
@@ -590,42 +602,30 @@ async function boot(): Promise<void> {
       return;
     }
 
-    const launch = (): void => {
-      if (!isEngineReady()) return;
-      requestedAtlasA2 = a2;
-      const asset = atlasAssetRequest ?? requestAtlasAsset(a2);
-      atlasAssetRequest = asset;
-      void asset.frame.then((frame) => {
-        if (!isEngineReady() || atlasAssetRequest !== asset) return;
-        atlasAssetRequest = null;
-        if (frame) {
-          atlasAssetCache.set(a2, frame);
-          if (atlasAssetCache.size > ATLAS_ASSET_CACHE_SIZE) {
-            const oldest = atlasAssetCache.keys().next();
-            if (!oldest.done) atlasAssetCache.delete(oldest.value);
-          }
-          presentAtlas(frame);
-          return;
+    requestedAtlasA2 = a2;
+    const asset = atlasAssetRequest ?? requestAtlasAsset(a2);
+    atlasAssetRequest = asset;
+    void asset.frame.then((frame) => {
+      if (!isEngineReady() || atlasAssetRequest !== asset) return;
+      atlasAssetRequest = null;
+      if (frame) {
+        atlasAssetCache.set(a2, frame);
+        if (atlasAssetCache.size > ATLAS_ASSET_CACHE_SIZE) {
+          const oldest = atlasAssetCache.keys().next();
+          if (!oldest.done) atlasAssetCache.delete(oldest.value);
         }
+        presentAtlas(frame);
+        return;
+      }
 
-        const params = { ...REFERENCE_ATLAS, a2 };
-        const fallback = (): void => {
-          if (!isEngineReady()) return;
-          wasm.beginAtlas(params);
-          atlasRemainingRows = ATLAS_HEIGHT;
-        };
-        if (!atlasWorker.render(params, presentAtlas, fallback)) fallback();
-      });
-    };
-
-    if (immediate) {
-      launch();
-    } else {
-      atlasDebounceTimer = window.setTimeout(() => {
-        atlasDebounceTimer = null;
-        launch();
-      }, ATLAS_DEBOUNCE_MS);
-    }
+      const params = { ...REFERENCE_ATLAS, a2 };
+      const fallback = (): void => {
+        if (!isEngineReady()) return;
+        wasm.beginAtlas(params);
+        atlasRemainingRows = ATLAS_HEIGHT;
+      };
+      if (!atlasWorker.render(params, presentAtlas, fallback)) fallback();
+    });
   }
 
   function updateLiveStatusPill(): void {
@@ -678,8 +678,8 @@ async function boot(): Promise<void> {
     pullMathValue.hidden = !state.mathLens;
     tiltMathValue.hidden = !state.mathLens;
     if (state.mathLens) {
-      pullMathValue.textContent = `K = ${state.k.toFixed(3)}`;
-      const signedA2 = `${state.a2 >= 0 ? "+" : ""}${state.a2.toFixed(2)}`;
+      pullMathValue.textContent = `K = ${state.k.toFixed(4)}`;
+      const signedA2 = `${state.a2 >= 0 ? "+" : ""}${state.a2.toFixed(3)}`;
       tiltMathValue.textContent = `a₂ = ${signedA2}`;
     }
 
@@ -1085,7 +1085,7 @@ async function boot(): Promise<void> {
     state.compareSplit = null;
 
     refreshProbeAndUI(true, evaluateGuide);
-    startAtlasRender(true);
+    startAtlasRender();
     scheduleSettledTapestryRender();
     flushUrlHash();
   }
@@ -1109,7 +1109,7 @@ async function boot(): Promise<void> {
     state.compareSplit = null;
 
     refreshProbeAndUI(true, true);
-    startAtlasRender(true);
+    startAtlasRender();
     scheduleSettledTapestryRender();
     flushUrlHash();
   }
@@ -1176,7 +1176,7 @@ async function boot(): Promise<void> {
 
     state.isLockedPin = lockPin;
     refreshProbeAndUI(true, true);
-    startAtlasRender(true);
+    startAtlasRender();
     scheduleSettledTapestryRender();
     flushUrlHash();
   }
@@ -1206,7 +1206,7 @@ async function boot(): Promise<void> {
 
     setDrawer(null, false);
     refreshProbeAndUI(true, true);
-    startAtlasRender(true);
+    startAtlasRender();
     scheduleSettledTapestryRender();
     flushUrlHash();
     showToast(`Restored: ${bm.title}`);
@@ -1706,7 +1706,7 @@ async function boot(): Promise<void> {
         state.universeId = snap.universeId;
         state.cropMode = snap.cropMode;
         refreshProbeAndUI(true, false);
-        startAtlasRender(true);
+        startAtlasRender();
         scheduleSettledTapestryRender();
       } else {
         syncControlStates();
@@ -1744,7 +1744,7 @@ async function boot(): Promise<void> {
         thMax: 1,
       };
       refreshProbeAndUI(true, false);
-      startAtlasRender(true);
+      startAtlasRender();
       scheduleSettledTapestryRender();
     }
 
@@ -1792,34 +1792,64 @@ async function boot(): Promise<void> {
   });
 
   // Direct Control Dock sliders
+  function settleSliders(): void {
+    if (!isEngineReady() || !sliderNeedsSettle || sliderPointers.size) return;
+    sliderNeedsSettle = false;
+    scheduleSettledTapestryRender();
+    if (tiltNeedsSettle) {
+      tiltNeedsSettle = false;
+      tiltPreviewDirty = false;
+      atlasScrubber.cancel();
+      sliderAtlasTarget = state.a2;
+    }
+    flushUrlHash();
+  }
+
+  function endSliderPointer(ev: PointerEvent): void {
+    if (sliderPointers.delete(ev.pointerId)) queueMicrotask(settleSliders);
+  }
+
+  function endSliderDrag(): void {
+    sliderPointers.clear();
+    settleSliders();
+  }
+
+  for (const slider of [sliderPull, sliderTilt]) {
+    slider.addEventListener("pointerdown", (ev) => sliderPointers.add(ev.pointerId));
+    slider.addEventListener("change", settleSliders);
+  }
+  window.addEventListener("pointerup", endSliderPointer, true);
+  window.addEventListener("pointercancel", endSliderPointer, true);
+  window.addEventListener("blur", endSliderDrag);
+
   sliderPull.addEventListener("input", () => {
-    const nextK = Number(sliderPull.value);
-    if (!Number.isFinite(nextK)) return;
+    const nextK = sliderPull.valueAsNumber;
+    if (!Number.isFinite(nextK) || nextK === state.k) return;
     state.k = clamp(nextK, ATLAS_K_MIN, ATLAS_K_MAX);
     probeRefreshPending = true;
-    scheduleInteractiveTapestryRender("parameters");
+    sliderNeedsSettle = true;
+    scheduleInteractiveTapestryRender("slider");
     scheduleUrlHashSync();
-  });
-
-  sliderPull.addEventListener("change", () => {
-    scheduleSettledTapestryRender();
-    flushUrlHash();
   });
 
   sliderTilt.addEventListener("input", () => {
-    const nextA2 = Number(sliderTilt.value);
-    if (!Number.isFinite(nextA2)) return;
+    const nextA2 = sliderTilt.valueAsNumber;
+    if (!Number.isFinite(nextA2) || nextA2 === state.a2) return;
+    if (!tiltNeedsSettle) {
+      atlasWorker.cancel();
+      atlasAssetRequest?.abort.abort();
+      atlasAssetRequest = null;
+      requestedAtlasA2 = Number.NaN;
+      atlasRemainingRows = 0;
+      sliderAtlasTarget = null;
+    }
     state.a2 = clamp(nextA2, -0.45, 0.45);
     probeRefreshPending = true;
-    scheduleInteractiveTapestryRender("parameters");
-    startAtlasRender(false);
+    sliderNeedsSettle = true;
+    tiltNeedsSettle = true;
+    tiltPreviewDirty = true;
+    scheduleInteractiveTapestryRender("slider");
     scheduleUrlHashSync();
-  });
-
-  sliderTilt.addEventListener("change", () => {
-    scheduleSettledTapestryRender();
-    startAtlasRender(true);
-    flushUrlHash();
   });
 
   // Live Beat Probe controls
@@ -1885,7 +1915,7 @@ async function boot(): Promise<void> {
     state.isPaused = next.isPaused;
 
     refreshProbeAndUI(true, false);
-    startAtlasRender(true);
+    startAtlasRender();
     scheduleSettledTapestryRender();
   });
 
@@ -2047,7 +2077,7 @@ async function boot(): Promise<void> {
   renderBookmarksUI();
   updateProbeUI(false);
   scheduleSettledTapestryRender();
-  startAtlasRender(true);
+  startAtlasRender();
 
   // Main animation & progressive refinement loop
   let lastFrameMs = performance.now();
@@ -2072,6 +2102,19 @@ async function boot(): Promise<void> {
     }
     if (refinementProgress === 1 && liveStatusDot.classList.contains("is-refining")) {
       updateLiveStatusPill();
+    }
+
+    if (tiltPreviewDirty) {
+      tiltPreviewDirty = false;
+      const a2 = state.a2;
+      void atlasScrubber.preview(a2).then((frame) => {
+        if (frame && tiltNeedsSettle && a2 === state.a2 && isEngineReady()) presentAtlas(frame);
+      });
+    }
+    if (sliderAtlasTarget !== null && !renderer.isRefining()) {
+      const target = sliderAtlasTarget;
+      sliderAtlasTarget = null;
+      if (target === state.a2) startAtlasRender();
     }
 
     if (atlasRemainingRows > 0) {
@@ -2146,10 +2189,6 @@ async function boot(): Promise<void> {
       renderRequestId = null;
     }
     clearPreviewSettleTimer();
-    if (atlasDebounceTimer !== null) {
-      window.clearTimeout(atlasDebounceTimer);
-      atlasDebounceTimer = null;
-    }
     if (hashDebounceTimer !== null) {
       window.clearTimeout(hashDebounceTimer);
       hashDebounceTimer = null;
@@ -2159,6 +2198,10 @@ async function boot(): Promise<void> {
       toastTimer = null;
     }
     window.removeEventListener("storage", handleStorageSync);
+    window.removeEventListener("pointerup", endSliderPointer, true);
+    window.removeEventListener("pointercancel", endSliderPointer, true);
+    window.removeEventListener("blur", endSliderDrag);
+    atlasScrubber.cancel();
     resizeObserver.disconnect();
     stageGesture.destroy();
     atlasPanel.destroy();
