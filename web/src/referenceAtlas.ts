@@ -4,6 +4,16 @@ import { loadRasterAsset } from "./referenceRaster";
 import type { AtlasParams } from "./wasmBridge";
 
 export const REFERENCE_ATLAS: Readonly<Required<AtlasParams>> = atlasConfig.params;
+/** Most Atlas frames that each in-memory frame cache keeps. */
+export const ATLAS_FRAME_CACHE_SIZE = 8;
+
+const { tiltScale, minTiltStep, maxTiltStep } = atlasConfig;
+
+/** The precomputed tilt step that is exactly `a2`, or null between steps and out of range. */
+function exactTiltStep(a2: number): number | null {
+  const step = Math.round(a2 * tiltScale);
+  return step >= minTiltStep && step <= maxTiltStep && a2 === step / tiltScale ? step : null;
+}
 
 function getPrecomputedAtlasIndex(params: AtlasParams): number | null {
   const reference = REFERENCE_ATLAS;
@@ -11,15 +21,18 @@ function getPrecomputedAtlasIndex(params: AtlasParams): number | null {
     (params.kMin ?? 0) !== reference.kMin || (params.kMax ?? 3.2) !== reference.kMax) {
     return null;
   }
-  const { tiltScale, minTiltStep, maxTiltStep } = atlasConfig;
-  const step = Math.round(params.a2 * tiltScale);
-  return step >= minTiltStep && step <= maxTiltStep && params.a2 === step / tiltScale
-    ? step - minTiltStep
-    : null;
+  const step = exactTiltStep(params.a2);
+  return step === null ? null : step - minTiltStep;
 }
 
 export function hasPrecomputedAtlas(params: AtlasParams): boolean {
   return getPrecomputedAtlasIndex(params) !== null;
+}
+
+async function loadAtlasRaster(assetBase: string, index: number, signal?: AbortSignal): Promise<AtlasFrame | null> {
+  const { width, height } = REFERENCE_ATLAS;
+  const rgba = await loadRasterAsset(`${assetBase}wasm/reference-atlas-${index}.bin`, width * height * 4, signal);
+  return rgba && { width, height, doneRows: height, rgba };
 }
 
 export async function loadReferenceAtlas(
@@ -28,10 +41,7 @@ export async function loadReferenceAtlas(
   signal?: AbortSignal,
 ): Promise<AtlasFrame | null> {
   const index = getPrecomputedAtlasIndex(params);
-  if (index === null) return null;
-  const { width, height } = REFERENCE_ATLAS;
-  const rgba = await loadRasterAsset(`${assetBase}wasm/reference-atlas-${index}.bin`, width * height * 4, signal);
-  return rgba && { width, height, doneRows: height, rgba };
+  return index === null ? null : loadAtlasRaster(assetBase, index, signal);
 }
 
 /** Blend the cached Atlas rasters surrounding a fine slider step during a drag. */
@@ -39,10 +49,8 @@ export function createAtlasScrubber(assetBase: string): {
   preview(a2: number): Promise<AtlasFrame | null>;
   cancel(): void;
 } {
-  type PendingAnchor = { abort: AbortController; frame: Promise<AtlasFrame | null> };
-  const { tiltScale, minTiltStep, maxTiltStep } = atlasConfig;
   const cache = new Map<number, AtlasFrame>();
-  const loads = new Map<number, PendingAnchor>();
+  const loads = new Map<number, { abort: AbortController; frame: Promise<AtlasFrame | null> }>();
   let revision = 0;
 
   function getOrLoad(step: number): Promise<AtlasFrame | null> {
@@ -56,32 +64,27 @@ export function createAtlasScrubber(assetBase: string): {
     if (pending) return pending.frame;
 
     const abort = new AbortController();
-    const framePromise = loadReferenceAtlas(
-      assetBase,
-      { ...REFERENCE_ATLAS, a2: step / tiltScale },
-      abort.signal,
-    ).then((frame) => {
-      if (loads.get(step) !== request) return null;
+    const frame = loadAtlasRaster(assetBase, step - minTiltStep, abort.signal).then((loaded) => {
+      // Every path that drops a load from `loads` also aborts it.
+      if (abort.signal.aborted) return null;
       loads.delete(step);
-      if (frame) {
-        cache.set(step, frame);
-        if (cache.size > 8) {
-          const oldest = cache.keys().next();
-          if (!oldest.done) cache.delete(oldest.value);
-        }
+      if (loaded) {
+        cache.set(step, loaded);
+        if (cache.size > ATLAS_FRAME_CACHE_SIZE) cache.delete(cache.keys().next().value!);
       }
-      return frame;
+      return loaded;
     });
-    const request: PendingAnchor = { abort, frame: framePromise };
-    loads.set(step, request);
-    return request.frame;
+    loads.set(step, { abort, frame });
+    return frame;
   }
 
-  function sample(lower: AtlasFrame | null, upper: AtlasFrame | null, fraction: number): AtlasFrame | null {
-    if (!lower || !upper || lower === upper) return lower ?? upper;
-    const rgba = new Uint8ClampedArray(lower.rgba.length);
+  function sample(lower: AtlasFrame | null | undefined, upper: AtlasFrame | null | undefined, fraction: number) {
+    if (!lower || !upper || lower === upper) return lower ?? upper ?? null;
+    const from = lower.rgba;
+    const to = upper.rgba;
+    const rgba = new Uint8ClampedArray(from.length);
     for (let i = 0; i < rgba.length; i += 1) {
-      rgba[i] = lower.rgba[i]! + (upper.rgba[i]! - lower.rgba[i]!) * fraction;
+      rgba[i] = from[i]! + (to[i]! - from[i]!) * fraction;
     }
     return { ...lower, rgba };
   }
@@ -90,9 +93,8 @@ export function createAtlasScrubber(assetBase: string): {
     async preview(a2) {
       if (!Number.isFinite(a2)) return null;
       const current = ++revision;
-      const scaled = Math.max(minTiltStep, Math.min(maxTiltStep, a2 * tiltScale));
-      const nearest = Math.round(scaled);
-      const step = a2 === nearest / tiltScale ? nearest : scaled;
+      // Snap exact steps first: 0.29 * 100 is 28.999999999999996, not 29.
+      const step = exactTiltStep(a2) ?? Math.max(minTiltStep, Math.min(maxTiltStep, a2 * tiltScale));
       const low = Math.floor(step);
       const high = Math.ceil(step);
       const fraction = step - low;
@@ -104,12 +106,12 @@ export function createAtlasScrubber(assetBase: string): {
       }
 
       const lower = getOrLoad(low);
-      const upper = high === low ? lower : getOrLoad(high);
-      const cached = sample(cache.get(low) ?? null, cache.get(high) ?? null, fraction);
+      const upper = getOrLoad(high);
+      const cached = sample(cache.get(low), cache.get(high), fraction);
       if (cached) return cached;
 
-      const frames = await Promise.all([lower, upper]);
-      return current === revision ? sample(frames[0], frames[1], fraction) : null;
+      const [lowerFrame, upperFrame] = await Promise.all([lower, upper]);
+      return current === revision ? sample(lowerFrame, upperFrame, fraction) : null;
     },
     cancel() {
       revision += 1;

@@ -37,7 +37,12 @@ import {
 import { BeatClockPanel } from "./panels/beatClockPanel";
 import { FoldingCurvePanel } from "./panels/foldingCurvePanel";
 import { UniverseAtlasPanel } from "./panels/universeAtlasPanel";
-import { createAtlasScrubber, loadReferenceAtlas, REFERENCE_ATLAS } from "./referenceAtlas";
+import {
+  ATLAS_FRAME_CACHE_SIZE,
+  createAtlasScrubber,
+  loadReferenceAtlas,
+  REFERENCE_ATLAS,
+} from "./referenceAtlas";
 import { isReferenceTapestry } from "./referenceTapestry";
 import {
   TapestryRenderer,
@@ -58,7 +63,6 @@ const REF_OM_MAX = REF_PRESET.omMax;
 const REF_OM_SPAN = REF_OM_MAX - REF_OM_MIN;
 
 const { height: ATLAS_HEIGHT, kMin: ATLAS_K_MIN, kMax: ATLAS_K_MAX } = REFERENCE_ATLAS;
-const ATLAS_ASSET_CACHE_SIZE = 8;
 const ATLAS_FALLBACK_ROWS_PER_FRAME = 2;
 
 const MAX_ZOOM = 2000;
@@ -610,7 +614,7 @@ async function boot(): Promise<void> {
       atlasAssetRequest = null;
       if (frame) {
         atlasAssetCache.set(a2, frame);
-        if (atlasAssetCache.size > ATLAS_ASSET_CACHE_SIZE) {
+        if (atlasAssetCache.size > ATLAS_FRAME_CACHE_SIZE) {
           const oldest = atlasAssetCache.keys().next();
           if (!oldest.done) atlasAssetCache.delete(oldest.value);
         }
