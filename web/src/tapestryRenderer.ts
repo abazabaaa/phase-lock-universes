@@ -9,6 +9,8 @@ export interface TapestryView {
   thMax: number;
 }
 
+export type TapestryMotion = "navigation" | "parameters";
+
 export interface TapestryOverlayOptions {
   view: TapestryView;
   probeOmega: number;
@@ -25,6 +27,11 @@ export interface TapestryOverlayOptions {
 
 interface PresentedFrame extends TapestryParams {
   rgba: Uint8ClampedArray<ArrayBuffer>;
+}
+
+interface RenderTarget {
+  key: string;
+  params: TapestryParams;
 }
 
 interface LandmarkLayoutItem {
@@ -69,10 +76,11 @@ const REF_OM_MAX = 0.94264;
 const REF_TH_MIN = 0.0;
 const REF_TH_MAX = 1.0;
 
-const PREVIEW_MAX_W = 320;
-const PREVIEW_MAX_H = 180;
-const PREVIEW_N_TRANS = 300;
-const PREVIEW_N_PLOT = 240;
+const MOTION_N_TRANS = 420;
+const MOTION_N_PLOT = 480;
+const MIN_REPROJECTED_COVERAGE = 0.8;
+const MIN_REPROJECTED_DETAIL = 0.55;
+const MIN_MOTION_DETAIL = 0.65;
 const FALLBACK_COLS_PER_TICK = 48;
 const FRAME_CACHE_SIZE = 3;
 
@@ -259,7 +267,8 @@ export class TapestryRenderer {
   private readonly viewTransform = new Float32Array([0, 0, 1, 1]);
   private readonly frameCache = new Map<string, PresentedFrame>();
   private workers: TapestryWorkerPool | null = null;
-  private activeJob: { key: string; params: TapestryParams } | null = null;
+  private activeJob: (RenderTarget & { motion: boolean }) | null = null;
+  private latestMotion: { target: RenderTarget; mode: TapestryMotion } | null = null;
   private refiningOnMain = false;
   private refineProgress = 1;
   private referenceFrame: PresentedFrame | null = null;
@@ -303,7 +312,8 @@ export class TapestryRenderer {
       const frame = { ...REFERENCE_TAPESTRY, rgba };
       this.referenceFrame = frame;
       const job = this.activeJob;
-      if (job?.key === renderKey(REFERENCE_TAPESTRY)) {
+      if (job?.key === renderKey(REFERENCE_TAPESTRY) &&
+          (!this.latestMotion || this.latestMotion.target.key === job.key)) {
         this.workers?.cancel();
         this.completeFrame(job.key, frame);
       }
@@ -545,24 +555,42 @@ export class TapestryRenderer {
   }
 
   scheduleRender(wasm: CircleWasmBridge, k: number, a2: number, view: TapestryView): void {
-    this.scheduleTapestry(wasm, k, a2, view, true);
+    if (this.destroyed || wasm.isDisposed) return;
+    this.latestMotion = null;
+    const target = this.renderTarget(k, a2, view);
+    if (this.presentCached(target)) return;
+    this.presentForTarget(wasm, target);
+    this.startExact(wasm, target);
   }
 
-  schedulePreview(wasm: CircleWasmBridge, k: number, a2: number, view: TapestryView): void {
-    this.scheduleTapestry(wasm, k, a2, view, false);
-  }
-
-  private scheduleTapestry(
+  scheduleMotion(
     wasm: CircleWasmBridge,
     k: number,
     a2: number,
     view: TapestryView,
-    refine: boolean,
+    mode: TapestryMotion,
   ): void {
     if (this.destroyed || wasm.isDisposed) return;
+    const target = this.renderTarget(k, a2, view);
+    this.latestMotion = { target, mode };
+    if (this.presentCached(target)) return;
+    this.presentForTarget(wasm, target);
+    const presented = this.lastPresentedFrame;
+    if (mode === "parameters" && !this.activeJob && presented && renderKey(presented) === target.key) return;
 
-    const isReference = isReferenceTapestry(k, a2, view);
-    const params = isReference ? REFERENCE_TAPESTRY : {
+    if (!this.workers?.isAvailable) {
+      // Give the main-thread fallback room to draw the gesture. Release starts exact refinement.
+      if (this.activeJob?.key !== target.key) {
+        this.activeJob = null;
+        this.refiningOnMain = false;
+      }
+      return;
+    }
+    if (!this.activeJob?.motion) this.continueMotion(wasm, target, mode);
+  }
+
+  private renderTarget(k: number, a2: number, view: TapestryView): RenderTarget {
+    const params = isReferenceTapestry(k, a2, view) ? REFERENCE_TAPESTRY : {
       ...REFERENCE_TAPESTRY,
       ...view,
       k,
@@ -570,44 +598,64 @@ export class TapestryRenderer {
       width: clamp(Math.round(this.cssW * this.dpr), 128, REFERENCE_TAPESTRY.width),
       height: clamp(Math.round(this.cssH * this.dpr), 128, REFERENCE_TAPESTRY.height),
     };
-    const key = renderKey(params);
-    if (this.activeJob?.key === key) return;
+    return { key: renderKey(params), params };
+  }
 
-    const cached = (isReference ? this.referenceFrame : null) ?? this.frameCache.get(key);
-    if (cached) {
-      if (this.lastPresentedFrame === cached && this.displayedViewKey === key && !this.activeJob) {
-        return;
-      }
+  private presentCached({ key }: RenderTarget): boolean {
+    const cached = (key === renderKey(REFERENCE_TAPESTRY) ? this.referenceFrame : null) ??
+      this.frameCache.get(key);
+    if (!cached) return false;
+
+    if (this.lastPresentedFrame !== cached || this.displayedViewKey !== key || this.activeJob) {
       this.workers?.cancel();
       this.completeFrame(key, cached);
-      return;
     }
+    return true;
+  }
 
-    if (!refine && this.activeJob) this.workers?.cancel();
-    const job = refine ? { key, params } : null;
-    this.activeJob = job;
-    this.refiningOnMain = false;
-    this.refineProgress = refine ? 0 : 1;
-    if (isReference) this.preloadReference();
+  private presentForTarget(wasm: CircleWasmBridge, { key, params }: RenderTarget): void {
+    if (this.displayedViewKey === key) return;
+    if (key === renderKey(REFERENCE_TAPESTRY)) this.preloadReference();
 
+    const source = this.findProjectionSource(params);
+    if (source) {
+      this.showFrame(key, source, params);
+    } else if (!this.lastPresentedFrame && key !== renderKey(REFERENCE_TAPESTRY)) {
+      this.presentBootstrap(wasm, { key, params });
+    }
+  }
+
+  private findProjectionSource(target: TapestryParams): PresentedFrame | null {
     const previous = this.lastPresentedFrame;
-    if (this.displayedViewKey !== key) {
-      if (previous?.k === k && previous.a2 === a2 && this.canReproject(previous, view)) {
-        this.displayedViewKey = key;
-        this.setViewTransform(previous, view);
-        this.presentStoredFrame();
-      } else if (!isReference || !refine) {
-        this.presentPreview(wasm, params, key);
+    const previousDetail = this.projectedDetail(previous, target);
+    if (previousDetail >= MIN_MOTION_DETAIL) return previous;
+
+    // A wider cached view can cover a zoom-out or a newly exposed part of a pan.
+    let best = previousDetail >= MIN_REPROJECTED_DETAIL ? previous : null;
+    let bestDetail = Math.max(MIN_REPROJECTED_DETAIL, previousDetail);
+    for (const frame of [this.referenceFrame, ...this.frameCache.values()]) {
+      const detail = this.projectedDetail(frame, target);
+      if (detail > bestDetail) {
+        best = frame;
+        bestDetail = detail;
       }
     }
+    return best;
+  }
 
-    if (!job) return;
+  private startExact(wasm: CircleWasmBridge, target: RenderTarget): void {
+    const { key, params } = target;
+    if (this.activeJob?.key === key && !this.activeJob.motion) return;
+    const job = { ...target, motion: false };
+    this.activeJob = job;
+    this.refiningOnMain = false;
+    this.refineProgress = 0;
+
     const startFallback = (): void => {
       if (this.activeJob !== job || this.destroyed || wasm.isDisposed) return;
-      if (this.displayedViewKey !== key) this.presentPreview(wasm, params, key);
+      if (!this.lastPresentedFrame) this.presentBootstrap(wasm, target);
       wasm.beginTapestry(params);
       this.refiningOnMain = true;
-      this.refineProgress = 0;
     };
     const accepted = this.workers?.render(params, {
       onFrame: (rgba) => {
@@ -621,28 +669,73 @@ export class TapestryRenderer {
     if (!accepted) startFallback();
   }
 
-  private canReproject(frame: PresentedFrame, view: TapestryView): boolean {
-    const omSpan = view.omMax - view.omMin;
-    const thSpan = view.thMax - view.thMin;
-    const omOverlap = Math.min(frame.omMax, view.omMax) - Math.max(frame.omMin, view.omMin);
-    const thOverlap = Math.min(frame.thMax, view.thMax) - Math.max(frame.thMin, view.thMin);
-    // Refresh the preview during long pans and deep zooms, before reprojection
-    // exposes a wide empty border or stretches a small patch of the old raster.
-    return (
-      omOverlap >= 0.75 * omSpan &&
-      thOverlap >= 0.75 * thSpan &&
-      frame.omMax - frame.omMin <= 3 * omSpan &&
-      frame.thMax - frame.thMin <= 3 * thSpan
-    );
+  private continueMotion(wasm: CircleWasmBridge, target: RenderTarget, mode: TapestryMotion): void {
+    const { key, params } = target;
+    if (mode === "navigation" && this.projectedDetail(this.lastPresentedFrame, params) >= MIN_MOTION_DETAIL) {
+      this.startExact(wasm, target);
+      return;
+    }
+
+    // Finish one full-size raster before taking the latest position. Restarting on
+    // every input can leave the same texture stretched throughout a fast gesture.
+    const job = { ...target, motion: true };
+    this.activeJob = job;
+    this.refiningOnMain = false;
+    this.refineProgress = 0;
+    const motionParams = { ...params, nTrans: MOTION_N_TRANS, nPlot: MOTION_N_PLOT };
+    const failed = (): void => {
+      if (this.activeJob === job) this.activeJob = null;
+    };
+    const accepted = this.workers?.render(motionParams, {
+      onFrame: (rgba) => {
+        if (this.activeJob !== job || wasm.isDisposed) return;
+        this.activeJob = null;
+        const latest = this.latestMotion;
+        if (!latest) return;
+
+        const frame = { ...motionParams, rgba };
+        if (latest.mode === "parameters") {
+          this.showFrame(key, frame);
+        } else {
+          const view = latest.target.params;
+          const detail = this.projectedDetail(frame, view);
+          if (detail >= MIN_REPROJECTED_DETAIL &&
+              detail >= this.projectedDetail(this.lastPresentedFrame, view)) {
+            this.showFrame(latest.target.key, frame, view);
+          }
+        }
+
+        if (latest.target.key !== key) {
+          this.continueMotion(wasm, latest.target, latest.mode);
+        } else if (latest.mode === "navigation") {
+          this.startExact(wasm, latest.target);
+        }
+      },
+      onError: failed,
+    });
+    if (!accepted) failed();
   }
 
-  private presentPreview(wasm: CircleWasmBridge, params: TapestryParams, key: string): void {
+  private projectedDetail(frame: PresentedFrame | null, target: TapestryParams): number {
+    if (!frame || frame.k !== target.k || frame.a2 !== target.a2) return 0;
+    const omSpan = target.omMax - target.omMin;
+    const thSpan = target.thMax - target.thMin;
+    const omOverlap = Math.min(frame.omMax, target.omMax) - Math.max(frame.omMin, target.omMin);
+    const thOverlap = Math.min(frame.thMax, target.thMax) - Math.max(frame.thMin, target.thMin);
+    const coverage = Math.max(0, omOverlap / omSpan) * Math.max(0, thOverlap / thSpan);
+    if (coverage < MIN_REPROJECTED_COVERAGE) return 0;
+    const omDetail = frame.width * omSpan / ((frame.omMax - frame.omMin) * target.width);
+    const thDetail = frame.height * thSpan / ((frame.thMax - frame.thMin) * target.height);
+    return coverage * Math.min(1, omDetail, thDetail);
+  }
+
+  private presentBootstrap(wasm: CircleWasmBridge, { key, params }: RenderTarget): void {
     const preview = {
       ...params,
-      width: clamp(Math.round(this.cssW), 64, PREVIEW_MAX_W),
-      height: clamp(Math.round(this.cssH), 64, PREVIEW_MAX_H),
-      nTrans: PREVIEW_N_TRANS,
-      nPlot: PREVIEW_N_PLOT,
+      width: clamp(Math.round(this.cssW), 64, 320),
+      height: clamp(Math.round(this.cssH), 64, 180),
+      nTrans: 300,
+      nPlot: 240,
     };
     wasm.computeTapestry(preview);
     this.showFrame(key, { ...preview, rgba: wasm.copyTapestryRgba() });
@@ -810,10 +903,10 @@ export class TapestryRenderer {
     ]);
   }
 
-  private showFrame(key: string, frame: PresentedFrame): void {
+  private showFrame(key: string, frame: PresentedFrame, view: TapestryView = frame): void {
     this.displayedViewKey = key;
     this.lastPresentedFrame = frame;
-    this.setViewTransform(frame, frame);
+    this.setViewTransform(frame, view);
     this.presentStoredFrame();
   }
 
@@ -1711,6 +1804,7 @@ export class TapestryRenderer {
     this.frameCache.clear();
     this.referenceFrame = null;
     this.activeJob = null;
+    this.latestMotion = null;
     this.lastPresentedFrame = null;
   }
 }

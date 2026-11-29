@@ -41,6 +41,7 @@ import { loadReferenceAtlas, REFERENCE_ATLAS } from "./referenceAtlas";
 import { isReferenceTapestry } from "./referenceTapestry";
 import {
   TapestryRenderer,
+  type TapestryMotion,
   type TapestryOverlayOptions,
   type TapestryView,
 } from "./tapestryRenderer";
@@ -400,8 +401,7 @@ async function boot(): Promise<void> {
     return;
   }
 
-  const tapestryWorkers = new TapestryWorkerPool(module);
-  renderer.setWorkers(tapestryWorkers);
+  renderer.setWorkers(new TapestryWorkerPool(module));
   const atlasWorker = new AtlasWorkerClient(module);
   const activeBackend = await backendReady;
   updateBackendBadge(activeBackend);
@@ -442,7 +442,7 @@ async function boot(): Promise<void> {
 
   let renderRequestId: number | null = null;
   let previewSettleTimer: number | null = null;
-  let previewRequested = false;
+  let tapestryMotion: TapestryMotion = "navigation";
   let probeRefreshPending = false;
   let atlasDebounceTimer: number | null = null;
   let hashDebounceTimer: number | null = null;
@@ -523,24 +523,18 @@ async function boot(): Promise<void> {
     };
   }
 
-  function scheduleInteractiveTapestryRender(preview: boolean): void {
+  function scheduleInteractiveTapestryRender(mode: TapestryMotion): void {
     if (!isEngineReady()) return;
     clearPreviewSettleTimer();
-    previewRequested = preview;
-    if (preview) {
-      previewSettleTimer = window.setTimeout(() => {
-        previewSettleTimer = null;
-        scheduleSettledTapestryRender();
-      }, PREVIEW_SETTLE_MS);
-    }
+    tapestryMotion = mode;
+    previewSettleTimer = window.setTimeout(() => {
+      previewSettleTimer = null;
+      scheduleSettledTapestryRender();
+    }, PREVIEW_SETTLE_MS);
     if (renderRequestId !== null) return;
     renderRequestId = window.requestAnimationFrame(() => {
       renderRequestId = null;
-      if (!previewRequested) {
-        scheduleSettledTapestryRender();
-        return;
-      }
-      renderer.schedulePreview(wasm, state.k, state.a2, state.view);
+      renderer.scheduleMotion(wasm, state.k, state.a2, state.view, tapestryMotion);
       overlayDirty = true;
       updateLiveStatusPill();
     });
@@ -1399,7 +1393,7 @@ async function boot(): Promise<void> {
 
       probeRefreshPending = true;
       if (dragging) {
-        scheduleInteractiveTapestryRender(true);
+        scheduleInteractiveTapestryRender("parameters");
       } else {
         scheduleSettledTapestryRender();
         flushUrlHash();
@@ -1440,8 +1434,7 @@ async function boot(): Promise<void> {
 
       panViewByPixels(info.dx, info.dy);
       overlayDirty = true;
-      // Reproject immediately and let the latest exact view start before release.
-      scheduleInteractiveTapestryRender(!tapestryWorkers.isAvailable);
+      scheduleInteractiveTapestryRender("navigation");
       scheduleUrlHashSync();
     },
     onPinchPan: (cdx, cdy, scale, cx, cy) => {
@@ -1454,7 +1447,7 @@ async function boot(): Promise<void> {
       overlayDirty = true;
       flushPendingProbe();
       evaluateFieldGuideProgress();
-      scheduleInteractiveTapestryRender(!tapestryWorkers.isAvailable);
+      scheduleInteractiveTapestryRender("navigation");
       scheduleUrlHashSync();
     },
     onWheel: (info: WheelGestureInfo) => {
@@ -1465,7 +1458,7 @@ async function boot(): Promise<void> {
       overlayDirty = true;
       flushPendingProbe();
       evaluateFieldGuideProgress();
-      scheduleInteractiveTapestryRender(false);
+      scheduleInteractiveTapestryRender("navigation");
       scheduleUrlHashSync();
     },
     onTap: (clientX, clientY) => {
@@ -1795,7 +1788,7 @@ async function boot(): Promise<void> {
     if (!Number.isFinite(nextK)) return;
     state.k = clamp(nextK, ATLAS_K_MIN, ATLAS_K_MAX);
     probeRefreshPending = true;
-    scheduleInteractiveTapestryRender(true);
+    scheduleInteractiveTapestryRender("parameters");
     scheduleUrlHashSync();
   });
 
@@ -1809,7 +1802,7 @@ async function boot(): Promise<void> {
     if (!Number.isFinite(nextA2)) return;
     state.a2 = clamp(nextA2, -0.45, 0.45);
     probeRefreshPending = true;
-    scheduleInteractiveTapestryRender(true);
+    scheduleInteractiveTapestryRender("parameters");
     startAtlasRender(false);
     scheduleUrlHashSync();
   });
@@ -2067,7 +2060,9 @@ async function boot(): Promise<void> {
     if (refinementProgress !== lastRefinementProgress) {
       lastRefinementProgress = refinementProgress;
       overlayDirty = true;
-      if (refinementProgress === 1) updateLiveStatusPill();
+    }
+    if (refinementProgress === 1 && liveStatusDot.classList.contains("is-refining")) {
+      updateLiveStatusPill();
     }
 
     if (atlasRemainingRows > 0) {

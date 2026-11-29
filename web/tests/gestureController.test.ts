@@ -12,6 +12,7 @@ import {
   type TapestryOverlayOptions,
   type TapestryView,
 } from "../src/tapestryRenderer";
+import type { TapestryWorkerPool } from "../src/tapestryWorkerPool";
 import { BeatClockPanel } from "../src/panels/beatClockPanel";
 import { FoldingCurvePanel } from "../src/panels/foldingCurvePanel";
 import { UniverseAtlasPanel } from "../src/panels/universeAtlasPanel";
@@ -660,6 +661,51 @@ describe("TapestryRenderer coordinate mapping, landmark hit-testing, and progres
     renderer.scheduleRender(wasm, 1.3, 0, view);
     expect(renderer.isRefining()).toBe(false);
     expect(renderer.tickRefinement(wasm)).toBe(false);
+
+    renderer.destroy();
+    wasm.dispose();
+  });
+
+  it("finishes a full-size scan frame, coalesces new inputs, and ignores a late preview on release", async () => {
+    const wasmPath = resolve(process.cwd(), "public/wasm/circle_wasm.wasm");
+    const wasm = await CircleWasmBridge.fromBytes(readFileSync(wasmPath));
+    const renderer = new TapestryRenderer(makeMockCanvas(960, 480), makeMockCanvas(960, 480));
+    const jobs: Parameters<TapestryWorkerPool["render"]>[] = [];
+    renderer.setWorkers({
+      isAvailable: true,
+      render(...job: Parameters<TapestryWorkerPool["render"]>) {
+        jobs.push(job);
+        return true;
+      },
+      cancel() {},
+      destroy() {},
+    } as TapestryWorkerPool);
+
+    const view: TapestryView = { omMin: 0, omMax: 1, thMin: 0, thMax: 1 };
+    const finishJob = (index: number): void => {
+      const [params, callbacks] = jobs[index]!;
+      callbacks.onFrame(new Uint8ClampedArray(params.width * params.height * 4));
+    };
+
+    renderer.scheduleMotion(wasm, 1.4, 0, view, "parameters");
+    renderer.scheduleMotion(wasm, 1.5, 0, view, "parameters");
+    renderer.scheduleMotion(wasm, 1.6, 0, view, "parameters");
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]![0]).toMatchObject({ width: 960, height: 480, k: 1.4 });
+
+    finishJob(0);
+    expect(jobs).toHaveLength(2);
+    expect(jobs[1]![0]).toMatchObject({ width: 960, height: 480, k: 1.6 });
+    renderer.scheduleRender(wasm, 1.6, 0, view);
+    expect(jobs).toHaveLength(3);
+    expect(jobs[2]![0]).toMatchObject({ width: 960, height: 480, nTrans: 1500, nPlot: 2200 });
+
+    finishJob(1);
+    expect(renderer.isRefining()).toBe(true);
+    finishJob(2);
+    expect(renderer.isRefining()).toBe(false);
+    renderer.scheduleRender(wasm, 1.6, 0, view);
+    expect(jobs).toHaveLength(3);
 
     renderer.destroy();
     wasm.dispose();
