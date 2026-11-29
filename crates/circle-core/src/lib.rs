@@ -358,7 +358,10 @@ fn crimson_bin_pixel(lo_position: f64, hi_position: f64) -> u32 {
     // The ramp is linear between stops and the position rises with density, so
     // in a bin with no stop strictly inside it, every channel is monotonic and
     // the two ends bound every colour in between.
-    if CRIMSON_STOPS.iter().any(|&(t, _)| lo_position < t && t < hi_position) {
+    if CRIMSON_STOPS
+        .iter()
+        .any(|&(t, _)| lo_position < t && t < hi_position)
+    {
         return UNCACHED_CRIMSON;
     }
     let lo = sample_crimson_ramp(lo_position);
@@ -564,6 +567,93 @@ fn summarize_tapestry_cycle(
     })
 }
 
+// The same one-pixel stroke is used when sampling a branch in either direction.
+const IVORY_RADIUS: f64 = 1.35;
+
+fn ivory_coverage(distance: f64) -> f64 {
+    0.5 + 0.5 * (std::f64::consts::PI * distance / IVORY_RADIUS).cos()
+}
+
+fn mark_cycle(column: &mut [f64], cycle: &[f64], cfg: &TapestryConfig, y_scale: f64, weight: f64) {
+    for &phase in cycle {
+        if !(cfg.th_min..=cfg.th_max).contains(&phase) {
+            continue;
+        }
+        let row = (cfg.th_max - phase) * y_scale;
+        let center = (row.round() as usize).min(column.len() - 1);
+        let first = center.saturating_sub(1);
+        let last = (center + 1).min(column.len() - 1);
+        for (offset, pixel) in column[first..=last].iter_mut().enumerate() {
+            let distance = (row - (first + offset) as f64).abs();
+            if distance < IVORY_RADIUS {
+                *pixel = pixel.max(weight * ivory_coverage(distance));
+            }
+        }
+    }
+}
+
+// Along a period-p branch the sensitivities obey s_next = 1 + f'(phase) * s.
+// Closing the cycle gives its slope with respect to pace at every visited phase.
+fn max_cycle_slope(cycle: &[f64], k: f64, a2: f64) -> f64 {
+    let mut slopes = [0.0; MAX_ORBIT_PERIOD];
+    let slopes = &mut slopes[..cycle.len()];
+    let mut gain = 1.0;
+    let mut shift = 0.0;
+    for (&phase, slope) in cycle.iter().zip(slopes.iter_mut()) {
+        *slope = deriv(phase, k, a2);
+        gain *= *slope;
+        shift = 1.0 + *slope * shift;
+    }
+    if gain.abs() >= 1.0 {
+        return 0.0;
+    }
+    let mut sensitivity = shift / (1.0 - gain);
+    let mut max = sensitivity.abs();
+    for &slope in slopes.iter() {
+        sensitivity = 1.0 + slope * sensitivity;
+        max = max.max(sensitivity.abs());
+    }
+    max
+}
+
+// Continue the observed cycle at a pace inside the pixel. Newton's method
+// solves F^p(phase) = phase (mod 1); a fold or failed solve adds no stroke.
+fn sample_locked_subpixel(
+    cfg: &TapestryConfig,
+    mut start: f64,
+    omega: f64,
+    period: usize,
+    column: &mut [f64],
+    y_scale: f64,
+    weight: f64,
+) {
+    let mut points = [0.0; MAX_ORBIT_PERIOD];
+    let cycle = &mut points[..period];
+    let tolerance = 1e-10_f64.min(0.01 / y_scale.abs());
+    for _ in 0..6 {
+        let mut phase = start;
+        let mut gain = 1.0;
+        for pt in cycle.iter_mut() {
+            *pt = phase;
+            gain *= deriv(phase, cfg.k, cfg.a2);
+            phase = step(phase, omega, cfg.k, cfg.a2);
+        }
+        let delta = phase - start;
+        let residual = delta - delta.round();
+        if residual.abs() <= tolerance {
+            if gain.abs() < 1.0 {
+                mark_cycle(column, cycle, cfg, y_scale, weight);
+            }
+            return;
+        }
+        let correction = residual / (1.0 - gain);
+        if !correction.is_finite() || correction.abs() > 0.5 / period as f64 {
+            return;
+        }
+        start = wrap_phase(start + correction);
+    }
+}
+
 /// Tapestry slice state supporting synchronous and chunked column rendering.
 pub struct TapestryState {
     pub config: TapestryConfig,
@@ -576,11 +666,13 @@ pub struct TapestryState {
     pub period: Vec<i32>,
     pub bistable: Vec<u8>,
     full_width: usize,
+    omega_per_pixel: f64,
     start_col: usize,
     ics: Vec<f64>,
     ic_hist: Vec<f64>,
     chaos_col: Vec<f64>,
     per_col: Vec<f64>,
+    steep_fixed_rows: Vec<(usize, f64)>,
     qp_col: Vec<f64>,
 }
 
@@ -603,11 +695,13 @@ impl TapestryState {
             period: Vec::new(),
             bistable: Vec::new(),
             full_width: 0,
+            omega_per_pixel: 0.0,
             start_col: 0,
             ics: Vec::new(),
             ic_hist: Vec::new(),
             chaos_col: Vec::new(),
             per_col: Vec::new(),
+            steep_fixed_rows: Vec::new(),
             qp_col: Vec::new(),
         }
     }
@@ -635,6 +729,11 @@ impl TapestryState {
         }
         self.config = clean;
         self.full_width = full_width;
+        self.omega_per_pixel = if full_width > 1 {
+            (cfg.om_max - cfg.om_min) / (full_width - 1) as f64
+        } else {
+            0.0
+        };
         self.start_col = start_col;
         self.next_col = 0;
 
@@ -659,6 +758,24 @@ impl TapestryState {
         self.period.resize(width, 0);
         self.bistable.clear();
         self.bistable.resize(width, 0);
+
+        self.steep_fixed_rows.clear();
+        if self.omega_per_pixel != 0.0 && height > 1 {
+            let d_phase = (clean.th_max - clean.th_min) / (height - 1) as f64;
+            for y in 0..height {
+                let phase = clean.th_max - y as f64 * d_phase;
+                let slope = deriv(phase, clean.k, clean.a2);
+                // For a fixed point, Ω = m - step_delta(θ, 0). Scan its steep
+                // portions by phase so even a fold inside a pixel ends accurately.
+                if (0.0..=1.0).contains(&phase)
+                    && slope.abs() < 1.0
+                    && ((1.0 - slope) * d_phase).abs() <= self.omega_per_pixel.abs()
+                {
+                    self.steep_fixed_rows
+                        .push((y, -step_delta(phase, 0.0, clean.k, clean.a2)));
+                }
+            }
+        }
 
         self.ics = critical_points(clean.k, clean.a2);
         self.ic_hist.resize(height, 0.0);
@@ -711,6 +828,14 @@ impl TapestryState {
         self.per_col.fill(0.0);
         self.qp_col.fill(0.0);
 
+        for &(row, offset) in &self.steep_fixed_rows {
+            let turns = omega - offset;
+            let distance = (turns - turns.round()).abs() / self.omega_per_pixel.abs();
+            if distance < IVORY_RADIUS {
+                self.per_col[row] = ivory_coverage(distance);
+            }
+        }
+
         let mut chaotic_ic_count: usize = 0;
         let mut qp_ic_count: usize = 0;
         let mut summaries: Vec<IcSummary> = Vec::with_capacity(self.ics.len());
@@ -726,29 +851,9 @@ impl TapestryState {
                     self.chaos_col[y] += self.ic_hist[y];
                 }
             } else if summary.period > 0 {
-                // Crisp sub-pixel anti-aliased ivory stroke at each settled cycle point.
-                let p = summary.period as usize;
-                for &pt in &summary.tail[(64 - p)..64] {
-                    if pt >= th_min && pt <= th_max {
-                        let yf = (th_max - pt) * y_scale;
-                        let y_center = yf.round() as isize;
-                        for dy in -1..=1 {
-                            let yy = y_center + dy;
-                            if yy >= 0 && (yy as usize) < height {
-                                let dist = (yf - (yy as f64)).abs();
-                                if dist < 1.35 {
-                                    // Smooth raised-cosine kernel (~1.35px radius) for crisp AA ivory lines.
-                                    let w =
-                                        0.5 * (1.0 + (std::f64::consts::PI * dist / 1.35).cos());
-                                    let idx = yy as usize;
-                                    if w > self.per_col[idx] {
-                                        self.per_col[idx] = w;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                let period = summary.period as usize;
+                let cycle = &summary.tail[summary.tail.len() - period..];
+                self.paint_periodic_cycle(cycle, global_col, omega, y_scale);
             } else {
                 // Quasiperiodic coasting or high-period Cantor edge.
                 qp_ic_count += 1;
@@ -834,6 +939,42 @@ impl TapestryState {
             self.rgba[off] = rgb[0].round().clamp(0.0, 255.0) as u8;
             self.rgba[off + 1] = rgb[1].round().clamp(0.0, 255.0) as u8;
             self.rgba[off + 2] = rgb[2].round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    fn paint_periodic_cycle(&mut self, cycle: &[f64], global_col: usize, omega: f64, y_scale: f64) {
+        let cfg = &self.config;
+        mark_cycle(&mut self.per_col, cycle, cfg, y_scale, 1.0);
+        if cycle.len() == 1 {
+            return; // Steep fixed points are already rasterized by phase.
+        }
+        let span = max_cycle_slope(cycle, cfg.k, cfg.a2) * (self.omega_per_pixel * y_scale).abs();
+        if span <= 1.0 {
+            return;
+        }
+        // Aim for one row between samples, with bounded work during drags.
+        let per_side = (0.5 * span).ceil().min(8.0) as i32;
+        let left = if global_col == 0 { 0 } else { -per_side };
+        let right = if global_col + 1 == self.full_width {
+            0
+        } else {
+            per_side
+        };
+        for i in left..=right {
+            if i == 0 {
+                continue;
+            }
+            let offset = 0.5 * f64::from(i) / f64::from(per_side);
+            // An off-center sample represents only its half of the pixel.
+            sample_locked_subpixel(
+                cfg,
+                cycle[0],
+                omega + offset * self.omega_per_pixel,
+                cycle.len(),
+                &mut self.per_col,
+                y_scale,
+                0.5 * ivory_coverage(offset),
+            );
         }
     }
 
@@ -1593,7 +1734,10 @@ mod tests {
                 assert_eq!(packed.to_le_bytes(), [r, g, b, 255]);
             }
         }
-        assert_ne!(tapestry_crimson_pixel(f64::INFINITY, bins), UNCACHED_CRIMSON);
+        assert_ne!(
+            tapestry_crimson_pixel(f64::INFINITY, bins),
+            UNCACHED_CRIMSON
+        );
         assert_eq!(tapestry_crimson_pixel(f64::NAN, bins), UNCACHED_CRIMSON);
     }
 
@@ -1634,6 +1778,84 @@ mod tests {
         let (phase, period) = settle_orbit(0.0, 0.0, 3.0, 0.0, N_TRANS);
         assert_eq!(period, 1);
         assert!(summarize_tapestry_cycle(phase, 0.0, 3.0, 0.0, period, N_PLOT).is_none());
+    }
+
+    #[test]
+    fn steep_fixed_points_cover_their_rows_and_leave_coexisting_branches_separate() {
+        let mut state = TapestryState::new();
+        for a2 in [-0.12, 0.0, 0.12] {
+            let cfg = TapestryConfig {
+                k: 3.17,
+                a2,
+                om_min: 0.0,
+                om_max: 1.0,
+                width: 1101,
+                height: 701,
+                ..TapestryConfig::default()
+            };
+            // Render only the central strip, at the full view's pixel spacing.
+            let first = 530;
+            state.begin_tapestry_strip(cfg, first, 571);
+            let width = state.config.width;
+            state.step_tapestry(width);
+            let rgb = |x, y| {
+                let offset: usize = 4 * (y * width + (x - first));
+                &state.rgba[offset..offset + 3]
+            };
+            let mut checked = 0;
+            for y in 0..cfg.height {
+                let phase = 1.0 - y as f64 / (cfg.height - 1) as f64;
+                let angle = TAU * phase;
+                let pace_slope = cfg.k * angle.cos() + 2.0 * a2 * (2.0 * angle).cos();
+                if pace_slope <= 0.0 || pace_slope > 0.45 {
+                    continue;
+                }
+                let omega =
+                    ((cfg.k * angle.sin() + a2 * (2.0 * angle).sin()) / TAU).rem_euclid(1.0);
+                let x = (omega * (cfg.width - 1) as f64).round() as usize;
+                if (first..first + width).contains(&x) {
+                    let pixel = rgb(x, y);
+                    assert!(pixel[0] >= 100 && pixel[0].abs_diff(pixel[2]) < 20);
+                    checked += 1;
+                }
+            }
+            assert!(checked >= 28);
+            for x in 549..=551 {
+                for y in 250..=450 {
+                    assert_eq!(rgb(x, y), BG_RGB);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn steep_two_cycle_adds_subpixel_coverage_in_a_single_worker_column() {
+        let cfg = TapestryConfig {
+            k: 3.17,
+            om_min: 0.0,
+            om_max: 1.0,
+            width: 1101,
+            height: 701,
+            ..TapestryConfig::default()
+        };
+        let x = 259;
+        // Independently iterate the two-cycle a quarter pixel left of the center.
+        let omega = (x as f64 - 0.25) / (cfg.width - 1) as f64;
+        let mut phase = 0.81;
+        for _ in 0..1500 {
+            phase = step(phase, omega, cfg.k, 0.0);
+        }
+        let other = step(phase, omega, cfg.k, 0.0);
+        assert!(circle_dist(phase, other) > 0.01);
+        assert!(circle_dist(phase, step(other, omega, cfg.k, 0.0)) < 1e-10);
+        let mut state = TapestryState::new();
+        state.begin_tapestry_strip(cfg, x, x + 1);
+        state.step_tapestry(1);
+        for point in [phase, other] {
+            let row = ((1.0 - point) * (cfg.height - 1) as f64).round() as usize;
+            let pixel = &state.rgba[4 * row..4 * row + 3];
+            assert!(pixel[0] > 80 && pixel[0].abs_diff(pixel[2]) < 20);
+        }
     }
 
     #[test]
