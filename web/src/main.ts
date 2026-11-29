@@ -1,0 +1,1677 @@
+import {
+  DogfoodStore,
+  decodeStateHash,
+  encodeStateHash,
+  sanitizeSimUrlState,
+  type DogfoodBookmark,
+  type SimUniverseId,
+  type SimUrlState,
+} from "./dogfoodStore";
+import {
+  FieldGuide,
+  type FieldGuideGoalId,
+  type FieldGuideState,
+} from "./fieldGuide";
+import {
+  SurfaceGestureController,
+  type DragMoveInfo,
+  type WheelGestureInfo,
+} from "./gestureController";
+import {
+  TAPESTRY_LANDMARKS,
+  UNIVERSE_PRESETS,
+  describeMathLens,
+  describePaceZone,
+  describeProbe,
+  describePullStage,
+  getTapestryLandmark,
+  getUniversePreset,
+  type AccentTone,
+  type CropMode,
+  type UniversePreset,
+} from "./ontology";
+import { BeatClockPanel } from "./panels/beatClockPanel";
+import { FoldingCurvePanel } from "./panels/foldingCurvePanel";
+import { UniverseAtlasPanel } from "./panels/universeAtlasPanel";
+import {
+  TapestryRenderer,
+  type TapestryOverlayOptions,
+  type TapestryView,
+} from "./tapestryRenderer";
+import {
+  CircleWasmBridge,
+  type ProbeTelemetry,
+  type TwinSnapshot,
+} from "./wasmBridge";
+
+const REF_PRESET: UniversePreset = UNIVERSE_PRESETS[0]!;
+const REF_OM_MIN = REF_PRESET.omMin;
+const REF_OM_MAX = REF_PRESET.omMax;
+const REF_OM_SPAN = REF_OM_MAX - REF_OM_MIN;
+
+const ATLAS_WIDTH = 240;
+const ATLAS_HEIGHT = 160;
+const ATLAS_K_MIN = 0.0;
+const ATLAS_K_MAX = 3.2;
+const ATLAS_ROWS_PER_FRAME = 16;
+
+const MAX_ZOOM = 2000;
+const TWIN_EPS0 = 1e-4;
+const BEAT_STEP_INTERVAL_SEC = 0.145;
+const HD_DEBOUNCE_MS = 140;
+const ATLAS_DEBOUNCE_MS = 110;
+const HASH_SYNC_DEBOUNCE_MS = 180;
+
+const LANDMARK_SHORT_LABELS: Readonly<Record<string, string>> = {
+  "calm-home-lock": "Calm Lock",
+  "the-cliff-edge": "Cliff Edge",
+  "crimson-fold": "Crimson Fold",
+  "quarter-turn-spark-island": "1:4 Island",
+  "split-beat-eyes": "1:3 Eyes",
+  "half-beat-bridge": "1:2 Bridge",
+};
+
+const OVERLAY_LANDMARKS: readonly { id: string; label: string; omega: number }[] =
+  TAPESTRY_LANDMARKS.map((lm) => ({
+    id: lm.id,
+    label: LANDMARK_SHORT_LABELS[lm.id] ?? lm.name,
+    omega: lm.omega,
+  }));
+
+interface AppState {
+  universeId: SimUniverseId;
+  k: number;
+  a2: number;
+  view: TapestryView;
+  probeOmega: number;
+  hoverOmega: number | null;
+  isLockedPin: boolean;
+  cropMode: CropMode;
+  mathLens: boolean;
+  compareSplit: number | null;
+  isPaused: boolean;
+  activeDrawer: "guide" | "notes" | null;
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function requireEl<T extends HTMLElement>(id: string): T {
+  const el = document.getElementById(id);
+  if (!el) {
+    throw new Error(`Missing required DOM element: #${id}`);
+  }
+  return el as T;
+}
+
+function matchPresetId(k: number, a2: number): SimUniverseId {
+  for (const preset of UNIVERSE_PRESETS) {
+    if (Math.abs(k - preset.k) < 0.0026 && Math.abs(a2 - preset.a2) < 0.005) {
+      return preset.id;
+    }
+  }
+  return "custom";
+}
+
+function isNearReferenceUniverse(k: number, a2: number): boolean {
+  return Math.abs(k - REF_PRESET.k) <= 0.18 && Math.abs(a2 - REF_PRESET.a2) <= 0.08;
+}
+
+function describeTiltBadge(a2: number): { label: string; tone: AccentTone } {
+  if (Math.abs(a2) < 0.015) {
+    return { label: "Symmetric Pulse", tone: "ivory" };
+  }
+  return a2 > 0
+    ? { label: "Forward-Leaning Pulse", tone: "amber" }
+    : { label: "Backward-Leaning Pulse", tone: "cyan" };
+}
+
+function formatZoom(zoom: number): string {
+  if (!Number.isFinite(zoom) || zoom <= 1.04) {
+    return "1.0×";
+  }
+  if (zoom < 10) {
+    return `${zoom.toFixed(1)}×`;
+  }
+  return `${Math.round(zoom)}×`;
+}
+
+function formatTimestamp(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return "";
+  }
+  return date.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function buildInitialState(hash: string): AppState {
+  const decoded = decodeStateHash(hash);
+  let base: UniversePreset = REF_PRESET;
+
+  if (decoded?.universeId && decoded.universeId !== "custom") {
+    base = getUniversePreset(decoded.universeId) ?? REF_PRESET;
+  }
+
+  const inferredCrop: CropMode =
+    decoded?.cropMode ??
+    (decoded && (decoded.omMin !== undefined || decoded.omMax !== undefined)
+      ? Math.abs((decoded.omMin ?? 0) - REF_OM_MIN) < 0.01 &&
+        Math.abs((decoded.omMax ?? 1) - REF_OM_MAX) < 0.01
+        ? "reference"
+        : "full"
+      : base.cropMode);
+
+  const defaultOmMin = inferredCrop === "reference" ? REF_OM_MIN : 0;
+  const defaultOmMax = inferredCrop === "reference" ? REF_OM_MAX : 1;
+
+  const clean = sanitizeSimUrlState({
+    universeId: decoded?.universeId ?? base.id,
+    k: decoded?.k ?? base.k,
+    a2: decoded?.a2 ?? base.a2,
+    omMin: decoded?.omMin ?? defaultOmMin,
+    omMax: decoded?.omMax ?? defaultOmMax,
+    thMin: decoded?.thMin ?? base.thMin,
+    thMax: decoded?.thMax ?? base.thMax,
+    probeOmega: decoded?.probeOmega ?? base.probeOmega,
+    cropMode: inferredCrop,
+    mathLens: decoded?.mathLens ?? false,
+  });
+
+  return {
+    universeId: matchPresetId(clean.k, clean.a2),
+    k: clean.k,
+    a2: clean.a2,
+    view: {
+      omMin: clean.omMin,
+      omMax: clean.omMax,
+      thMin: clean.thMin,
+      thMax: clean.thMax,
+    },
+    probeOmega: clean.probeOmega,
+    hoverOmega: null,
+    isLockedPin: true,
+    cropMode: clean.cropMode ?? inferredCrop,
+    mathLens: Boolean(clean.mathLens),
+    compareSplit: null,
+    isPaused: false,
+    activeDrawer: null,
+  };
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall back below when clipboard permission is unavailable.
+  }
+
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "true");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    area.style.pointerEvents = "none";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+async function boot(): Promise<void> {
+  // Core DOM bindings
+  const tapestryStage = requireEl<HTMLDivElement>("tapestry-stage");
+  const gpuCanvas = requireEl<HTMLCanvasElement>("gpu-canvas");
+  const overlayCanvas = requireEl<HTMLCanvasElement>("overlay-canvas");
+  const atlasCanvas = requireEl<HTMLCanvasElement>("atlas-canvas");
+  const beatClockCanvas = requireEl<HTMLCanvasElement>("beat-clock-canvas");
+  const foldingCurveCanvas = requireEl<HTMLCanvasElement>("folding-curve-canvas");
+
+  const presetButtons = Array.from(
+    document.querySelectorAll<HTMLButtonElement>(".preset-pill[data-preset-id]"),
+  );
+  const landmarkButtons = Array.from(
+    document.querySelectorAll<HTMLButtonElement>(".landmark-chip[data-landmark-id]"),
+  );
+
+  const btnMathLens = requireEl<HTMLButtonElement>("btn-math-lens");
+  const btnFieldGuide = requireEl<HTMLButtonElement>("btn-field-guide");
+  const btnFieldNotes = requireEl<HTMLButtonElement>("btn-field-notes");
+  const guideProgressBadge = requireEl<HTMLSpanElement>("guide-progress-badge");
+  const notesCountBadge = requireEl<HTMLSpanElement>("notes-count-badge");
+  const backendBadge = requireEl<HTMLSpanElement>("backend-badge");
+
+  const liveStatusDot = requireEl<HTMLSpanElement>("live-status-dot");
+  const liveStatusText = requireEl<HTMLSpanElement>("live-status-text");
+  const btnCropMode = requireEl<HTMLButtonElement>("btn-crop-mode");
+  const btnCompareRef = requireEl<HTMLButtonElement>("btn-compare-ref");
+  const btnResetView = requireEl<HTMLButtonElement>("btn-reset-view");
+  const btnResetUniverse = requireEl<HTMLButtonElement>("btn-reset-universe");
+  const btnQuickBookmark = requireEl<HTMLButtonElement>("btn-quick-bookmark");
+  const btnQuickCopyLink = requireEl<HTMLButtonElement>("btn-quick-copy-link");
+
+  const compareBar = requireEl<HTMLDivElement>("compare-bar");
+  const compareSplitInput = requireEl<HTMLInputElement>("compare-split-input");
+  const compareSplitReadout = requireEl<HTMLSpanElement>("compare-split-readout");
+  const toastBanner = requireEl<HTMLDivElement>("toast-banner");
+
+  const sliderPull = requireEl<HTMLInputElement>("slider-pull");
+  const sliderTilt = requireEl<HTMLInputElement>("slider-tilt");
+  const pullStageBadge = requireEl<HTMLSpanElement>("pull-stage-badge");
+  const pullMathValue = requireEl<HTMLSpanElement>("pull-math-value");
+  const tiltStageBadge = requireEl<HTMLSpanElement>("tilt-stage-badge");
+  const tiltMathValue = requireEl<HTMLSpanElement>("tilt-math-value");
+  const landmarkDockRow = requireEl<HTMLDivElement>("landmark-dock-row");
+  const btnPinMode = requireEl<HTMLButtonElement>("btn-pin-mode");
+
+  const conceptRegimeBadge = requireEl<HTMLSpanElement>("concept-regime-badge");
+  const conceptPaceBadge = requireEl<HTMLSpanElement>("concept-pace-badge");
+  const conceptHeadline = requireEl<HTMLHeadingElement>("concept-headline");
+  const conceptStory = requireEl<HTMLParagraphElement>("concept-story");
+  const conceptAnalogy = requireEl<HTMLParagraphElement>("concept-analogy");
+  const conceptPaceNote = requireEl<HTMLParagraphElement>("concept-pace-note");
+
+  const mathLensBox = requireEl<HTMLDivElement>("math-lens-box");
+  const mathEquation = requireEl<HTMLElement>("math-equation");
+  const mathOmega = requireEl<HTMLElement>("math-omega");
+  const mathK = requireEl<HTMLElement>("math-k");
+  const mathA2 = requireEl<HTMLElement>("math-a2");
+  const mathStretch = requireEl<HTMLElement>("math-stretch");
+  const mathSlope = requireEl<HTMLElement>("math-slope");
+  const mathWinding = requireEl<HTMLElement>("math-winding");
+  const mathFoldExplanation = requireEl<HTMLParagraphElement>("math-fold-explanation");
+
+  const btnPlayPause = requireEl<HTMLButtonElement>("btn-play-pause");
+  const btnStepBeat = requireEl<HTMLButtonElement>("btn-step-beat");
+  const btnNudgeTwin = requireEl<HTMLButtonElement>("btn-nudge-twin");
+
+  const drawerBackdrop = requireEl<HTMLDivElement>("drawer-backdrop");
+  const drawerGuide = requireEl<HTMLElement>("drawer-field-guide");
+  const drawerNotes = requireEl<HTMLElement>("drawer-field-notes");
+  const btnCloseGuide = requireEl<HTMLButtonElement>("btn-close-guide");
+  const btnCloseNotes = requireEl<HTMLButtonElement>("btn-close-notes");
+  const guideDrawerSummary = requireEl<HTMLParagraphElement>("guide-drawer-summary");
+  const guideProgressFill = requireEl<HTMLDivElement>("guide-progress-fill");
+  const fieldGuideList = requireEl<HTMLDivElement>("field-guide-list");
+  const btnResetGuide = requireEl<HTMLButtonElement>("btn-reset-guide");
+
+  const noteComposeForm = requireEl<HTMLFormElement>("note-compose-form");
+  const noteInput = requireEl<HTMLInputElement>("note-input");
+  const btnDrawerCopyLink = requireEl<HTMLButtonElement>("btn-drawer-copy-link");
+  const btnExportJson = requireEl<HTMLButtonElement>("btn-export-json");
+  const bookmarksList = requireEl<HTMLDivElement>("bookmarks-list");
+
+  // Persistent domain stores
+  const fieldGuide = new FieldGuide();
+  const dogfoodStore = new DogfoodStore();
+  const state: AppState = buildInitialState(window.location.hash);
+
+  // Toast helper
+  let toastTimer: number | null = null;
+  function showToast(message: string, durationMs = 2600): void {
+    toastBanner.textContent = message;
+    toastBanner.hidden = false;
+    if (toastTimer !== null) {
+      window.clearTimeout(toastTimer);
+    }
+    toastTimer = window.setTimeout(() => {
+      toastBanner.hidden = true;
+      toastTimer = null;
+    }, durationMs);
+  }
+
+  // Backend badge helper
+  function updateBackendBadge(backend: "webgpu" | "canvas2d"): void {
+    backendBadge.dataset.backend = backend;
+    backendBadge.textContent = backend === "webgpu" ? "WebGPU" : "Canvas2D";
+    backendBadge.title =
+      backend === "webgpu"
+        ? "Presenting tapestry via WebGPU texture pipeline"
+        : "Presenting tapestry via high-DPI Canvas2D fallback";
+  }
+
+  // Load WASM engine & initialize renderer + panels
+  const metaEnv = (import.meta as ImportMeta & { env?: { BASE_URL?: string } }).env;
+  const assetBase = metaEnv?.BASE_URL ?? "/";
+  const wasmUrl = `${assetBase}wasm/circle_wasm.wasm`;
+  let wasm: CircleWasmBridge;
+  try {
+    wasm = await CircleWasmBridge.fromUrl(wasmUrl);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    conceptRegimeBadge.textContent = "Engine Error";
+    conceptRegimeBadge.dataset.tone = "crimson";
+    conceptHeadline.textContent = "Could not load the simulation engine";
+    conceptStory.textContent = `Unable to fetch or instantiate ${wasmUrl}: ${message}`;
+    backendBadge.textContent = "Offline";
+    return;
+  }
+
+  const renderer = new TapestryRenderer(gpuCanvas, overlayCanvas, updateBackendBadge);
+  const activeBackend = await renderer.init();
+  updateBackendBadge(activeBackend);
+
+  // Load original reference image for Compare Ref curtain
+  const refImg = new Image();
+  refImg.decoding = "async";
+  refImg.addEventListener("load", () => {
+    renderer.setCompareImage(refImg);
+    overlayDirty = true;
+  });
+  refImg.src = `${assetBase}reference_tapestry.jpg`;
+
+  const beatClock = new BeatClockPanel(beatClockCanvas);
+  const foldingCurve = new FoldingCurvePanel(foldingCurveCanvas);
+
+  let currentProbe: ProbeTelemetry = wasm.probeColumn(
+    state.probeOmega,
+    state.k,
+    state.a2,
+  );
+  let currentTwin: TwinSnapshot = wasm.resetTwin(
+    state.probeOmega,
+    state.k,
+    state.a2,
+    TWIN_EPS0,
+  );
+  let currentTone: AccentTone = describeProbe(currentProbe).accentTone;
+
+  let pulsePhase = 0;
+  let overlayDirty = true;
+  let probesDirty = true;
+  let atlasDirty = true;
+  let atlasRemainingRows = 0;
+  let renderedAtlasA2 = Number.NaN;
+
+  let hdDebounceTimer: number | null = null;
+  let atlasDebounceTimer: number | null = null;
+  let hashDebounceTimer: number | null = null;
+  let draggingCompareDivider = false;
+
+  let stageCssW = Math.max(1, Math.round(tapestryStage.clientWidth));
+  let stageCssH = Math.max(1, Math.round(tapestryStage.clientHeight));
+
+  function getBaseOmSpan(): number {
+    return state.cropMode === "reference" ? REF_OM_SPAN : 1.0;
+  }
+
+  function getZoomFactor(): number {
+    const omSpan = Math.max(1e-6, state.view.omMax - state.view.omMin);
+    const thSpan = Math.max(1e-6, state.view.thMax - state.view.thMin);
+    const baseOm = getBaseOmSpan();
+    return Math.max(1, Math.max(baseOm / omSpan, 1.0 / thSpan));
+  }
+
+  function buildSimUrlState(): SimUrlState {
+    return sanitizeSimUrlState({
+      universeId: state.universeId,
+      k: state.k,
+      a2: state.a2,
+      omMin: state.view.omMin,
+      omMax: state.view.omMax,
+      thMin: state.view.thMin,
+      thMax: state.view.thMax,
+      probeOmega: state.probeOmega,
+      cropMode: state.cropMode,
+      mathLens: state.mathLens,
+    });
+  }
+
+  function flushUrlHash(): void {
+    if (hashDebounceTimer !== null) {
+      window.clearTimeout(hashDebounceTimer);
+      hashDebounceTimer = null;
+    }
+    const nextHash = encodeStateHash(buildSimUrlState());
+    if (window.location.hash !== nextHash) {
+      window.history.replaceState(null, "", nextHash);
+    }
+  }
+
+  function scheduleUrlHashSync(): void {
+    if (hashDebounceTimer !== null) {
+      window.clearTimeout(hashDebounceTimer);
+    }
+    hashDebounceTimer = window.setTimeout(() => {
+      flushUrlHash();
+    }, HASH_SYNC_DEBOUNCE_MS);
+  }
+
+  function getOverlayOptions(): TapestryOverlayOptions {
+    return {
+      view: state.view,
+      probeOmega: state.probeOmega,
+      hoverOmega: state.hoverOmega,
+      probeOrbitPoints: currentProbe.orbitPoints,
+      probeTone: currentTone,
+      mathLens: state.mathLens,
+      showLandmarks: isNearReferenceUniverse(state.k, state.a2),
+      landmarks: OVERLAY_LANDMARKS,
+      compareSplit: state.compareSplit,
+      pulsePhase,
+      isLockedPin: state.isLockedPin,
+    };
+  }
+
+  function scheduleInteractiveTapestryRender(): void {
+    if (hdDebounceTimer !== null) {
+      window.clearTimeout(hdDebounceTimer);
+    }
+    renderer.scheduleRender(wasm, state.k, state.a2, state.view, true);
+    hdDebounceTimer = window.setTimeout(() => {
+      hdDebounceTimer = null;
+      renderer.scheduleRender(wasm, state.k, state.a2, state.view, false);
+      updateLiveStatusPill();
+    }, HD_DEBOUNCE_MS);
+    updateLiveStatusPill();
+  }
+
+  function scheduleSettledTapestryRender(): void {
+    if (hdDebounceTimer !== null) {
+      window.clearTimeout(hdDebounceTimer);
+      hdDebounceTimer = null;
+    }
+    renderer.scheduleRender(wasm, state.k, state.a2, state.view, false);
+    updateLiveStatusPill();
+  }
+
+  function startAtlasRender(immediate: boolean): void {
+    if (Math.abs(state.a2 - renderedAtlasA2) < 1e-4 && atlasRemainingRows === 0) {
+      return;
+    }
+    if (atlasDebounceTimer !== null) {
+      window.clearTimeout(atlasDebounceTimer);
+      atlasDebounceTimer = null;
+    }
+    const launch = (): void => {
+      renderedAtlasA2 = state.a2;
+      wasm.beginAtlas({
+        a2: state.a2,
+        width: ATLAS_WIDTH,
+        height: ATLAS_HEIGHT,
+        kMin: ATLAS_K_MIN,
+        kMax: ATLAS_K_MAX,
+      });
+      atlasRemainingRows = wasm.stepAtlas(ATLAS_ROWS_PER_FRAME);
+      atlasDirty = true;
+    };
+
+    if (immediate) {
+      launch();
+    } else {
+      atlasDebounceTimer = window.setTimeout(() => {
+        atlasDebounceTimer = null;
+        launch();
+      }, ATLAS_DEBOUNCE_MS);
+    }
+  }
+
+  function updateLiveStatusPill(): void {
+    const matchedPreset =
+      state.universeId !== "custom" ? getUniversePreset(state.universeId) : undefined;
+    let universeLabel: string;
+    if (matchedPreset) {
+      universeLabel = matchedPreset.name;
+    } else {
+      const pullStage = describePullStage(state.k).label;
+      universeLabel =
+        Math.abs(state.a2) >= 0.02 ? `${pullStage} (Tilted)` : pullStage;
+    }
+
+    const refining = renderer.isRefining();
+    liveStatusDot.classList.toggle("is-refining", refining);
+    liveStatusText.textContent = `${universeLabel} · ${formatZoom(getZoomFactor())}`;
+  }
+
+  function syncControlStates(): void {
+    state.universeId = matchPresetId(state.k, state.a2);
+
+    // Preset pills
+    for (const btn of presetButtons) {
+      const isMatch = btn.dataset.presetId === state.universeId;
+      btn.setAttribute("aria-pressed", isMatch ? "true" : "false");
+    }
+
+    // Sliders & conceptual badges
+    sliderPull.value = String(state.k);
+    sliderTilt.value = String(state.a2);
+
+    const pullStage = describePullStage(state.k);
+    pullStageBadge.textContent = pullStage.label;
+    pullStageBadge.dataset.tone = pullStage.tone;
+
+    const tiltInfo = describeTiltBadge(state.a2);
+    tiltStageBadge.textContent = tiltInfo.label;
+    tiltStageBadge.dataset.tone = tiltInfo.tone;
+
+    // Math Lens readouts (strictly hidden when Math Lens is off)
+    pullMathValue.hidden = !state.mathLens;
+    tiltMathValue.hidden = !state.mathLens;
+    if (state.mathLens) {
+      pullMathValue.textContent = `K = ${state.k.toFixed(3)}`;
+      const signedA2 = `${state.a2 >= 0 ? "+" : ""}${state.a2.toFixed(2)}`;
+      tiltMathValue.textContent = `a₂ = ${signedA2}`;
+    }
+
+    // Landmark dock visibility & active highlight
+    const showLandmarks = isNearReferenceUniverse(state.k, state.a2);
+    landmarkDockRow.hidden = !showLandmarks;
+    if (showLandmarks) {
+      for (const chip of landmarkButtons) {
+        const lm = getTapestryLandmark(chip.dataset.landmarkId ?? "");
+        const active =
+          lm !== undefined && Math.abs(state.probeOmega - lm.omega) < 0.012;
+        chip.classList.toggle("is-active", active);
+      }
+    }
+
+    // Crop mode toggle
+    const isFull = state.cropMode === "full";
+    btnCropMode.textContent = isFull ? "Ref Crop" : "Full Cycle";
+    btnCropMode.setAttribute("aria-pressed", isFull ? "true" : "false");
+
+    // Compare Ref toggle & bar
+    const compareActive = state.compareSplit !== null;
+    btnCompareRef.setAttribute("aria-pressed", compareActive ? "true" : "false");
+    compareBar.hidden = !compareActive;
+    if (state.compareSplit !== null) {
+      compareSplitInput.value = state.compareSplit.toFixed(2);
+      compareSplitReadout.textContent = `${Math.round(state.compareSplit * 100)}%`;
+    }
+
+    // Math Lens button & box
+    btnMathLens.setAttribute("aria-pressed", state.mathLens ? "true" : "false");
+    mathLensBox.hidden = !state.mathLens;
+
+    // Pin mode button
+    btnPinMode.setAttribute("aria-pressed", state.isLockedPin ? "true" : "false");
+    btnPinMode.textContent = state.isLockedPin ? "Pin Locked" : "Hover Preview";
+
+    // Play/Pause button
+    btnPlayPause.setAttribute("aria-pressed", state.isPaused ? "true" : "false");
+    btnPlayPause.textContent = state.isPaused ? "Play" : "Pause";
+    btnPlayPause.setAttribute(
+      "aria-label",
+      state.isPaused ? "Play live beat probes" : "Pause live beat probes",
+    );
+
+    // Drawer button states
+    btnFieldGuide.setAttribute(
+      "aria-pressed",
+      state.activeDrawer === "guide" ? "true" : "false",
+    );
+    btnFieldNotes.setAttribute(
+      "aria-pressed",
+      state.activeDrawer === "notes" ? "true" : "false",
+    );
+
+    updateLiveStatusPill();
+  }
+
+  function renderConceptCard(): void {
+    const desc = describeProbe(currentProbe);
+    const pace = describePaceZone(
+      currentProbe.omega,
+      currentProbe.k,
+      currentProbe.windingNum,
+      currentProbe.windingDen,
+    );
+
+    currentTone = desc.accentTone;
+
+    conceptRegimeBadge.textContent = desc.badge;
+    conceptRegimeBadge.dataset.tone = desc.accentTone;
+    conceptPaceBadge.textContent = `${pace.zoneName} · ${pace.ratioBadge}`;
+    conceptHeadline.textContent = desc.headline;
+    conceptStory.textContent = desc.story;
+    conceptAnalogy.textContent = desc.analogy;
+    conceptPaceNote.textContent = pace.paceNote;
+
+    mathLensBox.hidden = !state.mathLens;
+    if (state.mathLens) {
+      const sheet = describeMathLens(currentProbe);
+      mathEquation.textContent = sheet.equation;
+      mathOmega.textContent = sheet.omegaLabel;
+      mathK.textContent = sheet.kLabel;
+      mathA2.textContent = sheet.a2Label;
+      mathStretch.textContent = sheet.stretchRateLabel;
+      mathSlope.textContent = sheet.slopeLabel;
+      mathWinding.textContent = sheet.windingLabel;
+      mathFoldExplanation.textContent = sheet.foldExplanation;
+    }
+  }
+
+  function renderFieldGuideUI(guideState: FieldGuideState): void {
+    guideProgressBadge.textContent = `${guideState.completedCount}/${guideState.totalCount}`;
+    guideDrawerSummary.textContent = `${guideState.completedCount} / ${guideState.totalCount} discoveries complete`;
+    const pct =
+      guideState.totalCount > 0
+        ? (guideState.completedCount / guideState.totalCount) * 100
+        : 0;
+    guideProgressFill.style.width = `${pct.toFixed(1)}%`;
+
+    fieldGuideList.replaceChildren();
+    for (const item of guideState.items) {
+      const card = document.createElement("article");
+      card.className = item.completed ? "guide-card is-complete" : "guide-card";
+
+      const top = document.createElement("div");
+      top.className = "guide-card-top";
+
+      const title = document.createElement("h3");
+      title.className = "guide-card-title";
+      title.textContent = item.title;
+
+      const check = document.createElement("span");
+      check.className = "guide-check";
+      check.textContent = item.completed ? "✓ Discovered" : "Undiscovered";
+
+      top.append(title, check);
+
+      const prompt = document.createElement("p");
+      prompt.className = "guide-card-prompt";
+      prompt.textContent = item.prompt;
+
+      const hint = document.createElement("p");
+      hint.className = "guide-card-hint";
+      hint.textContent = item.hint;
+
+      const actions = document.createElement("div");
+      actions.className = "guide-card-actions";
+
+      const jumpBtn = document.createElement("button");
+      jumpBtn.type = "button";
+      jumpBtn.className = "secondary-btn";
+      jumpBtn.textContent = "Jump Nearby";
+      jumpBtn.setAttribute("aria-label", `Jump nearby for ${item.title}`);
+      jumpBtn.addEventListener("click", () => {
+        jumpNearbyForGoal(item.id);
+      });
+
+      actions.append(jumpBtn);
+      card.append(top, prompt, hint, actions);
+      fieldGuideList.append(card);
+    }
+  }
+
+  function evaluateFieldGuideProgress(): void {
+    const result = fieldGuide.evaluate({
+      probe: currentProbe,
+      zoom: getZoomFactor(),
+      paused: state.isPaused,
+    });
+    renderFieldGuideUI(result);
+    if (result.newlyCompleted.length > 0) {
+      const firstId = result.newlyCompleted[0]!;
+      const matched = result.items.find((it) => it.id === firstId);
+      const label = matched ? matched.title : "New discovery";
+      showToast(
+        `Field Guide unlocked: ${label} (${result.completedCount}/${result.totalCount})`,
+        3200,
+      );
+    }
+  }
+
+  function renderBookmarksUI(): void {
+    const items = dogfoodStore.list();
+    notesCountBadge.textContent = String(items.length);
+    bookmarksList.replaceChildren();
+
+    if (items.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "empty-state";
+      empty.textContent =
+        "No moments saved yet. Click Bookmark on the tapestry or Save Current Moment above to record a finding.";
+      bookmarksList.append(empty);
+      return;
+    }
+
+    for (const bm of items) {
+      const card = document.createElement("article");
+      card.className = "bookmark-card";
+
+      const top = document.createElement("div");
+      top.className = "bookmark-top";
+
+      const title = document.createElement("h3");
+      title.className = "bookmark-title";
+      title.textContent = bm.title;
+
+      const time = document.createElement("span");
+      time.className = "bookmark-time";
+      time.textContent = formatTimestamp(bm.createdAt);
+
+      top.append(title, time);
+
+      const summary = document.createElement("p");
+      summary.className = "bookmark-summary";
+      summary.textContent = bm.conceptualSummary;
+
+      card.append(top, summary);
+
+      if (bm.note.trim() !== "") {
+        const noteEl = document.createElement("p");
+        noteEl.className = "bookmark-note";
+        noteEl.textContent = bm.note;
+        card.append(noteEl);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "bookmark-actions";
+
+      const jumpBtn = document.createElement("button");
+      jumpBtn.type = "button";
+      jumpBtn.className = "secondary-btn";
+      jumpBtn.textContent = "Jump";
+      jumpBtn.setAttribute("aria-label", `Jump to saved moment ${bm.title}`);
+      jumpBtn.addEventListener("click", () => {
+        restoreBookmark(bm);
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "danger-ghost-btn";
+      delBtn.textContent = "Delete";
+      delBtn.setAttribute("aria-label", `Delete saved moment ${bm.title}`);
+      delBtn.addEventListener("click", () => {
+        dogfoodStore.remove(bm.id);
+        renderBookmarksUI();
+        showToast("Removed saved moment.");
+      });
+
+      actions.append(jumpBtn, delBtn);
+      card.append(actions);
+      bookmarksList.append(card);
+    }
+  }
+
+  function setDrawer(next: "guide" | "notes" | null): void {
+    state.activeDrawer = next;
+    drawerGuide.hidden = next !== "guide";
+    drawerNotes.hidden = next !== "notes";
+    drawerBackdrop.hidden = next === null;
+    syncControlStates();
+    if (next === "notes") {
+      noteInput.focus();
+    } else if (next === "guide") {
+      btnCloseGuide.focus();
+    }
+  }
+
+  function refreshProbeAndUI(
+    resetTwinWalkers: boolean,
+    evaluateGuide: boolean,
+  ): void {
+    currentProbe = wasm.probeColumn(state.probeOmega, state.k, state.a2);
+    if (resetTwinWalkers) {
+      currentTwin = wasm.resetTwin(state.probeOmega, state.k, state.a2, TWIN_EPS0);
+    }
+    renderConceptCard();
+    syncControlStates();
+    overlayDirty = true;
+    probesDirty = true;
+    atlasDirty = true;
+    if (evaluateGuide) {
+      evaluateFieldGuideProgress();
+    }
+  }
+
+  function applyUniversePreset(preset: UniversePreset, evaluateGuide: boolean): void {
+    state.universeId = preset.id;
+    state.k = preset.k;
+    state.a2 = preset.a2;
+    state.cropMode = preset.cropMode;
+    state.view = {
+      omMin: preset.omMin,
+      omMax: preset.omMax,
+      thMin: preset.thMin,
+      thMax: preset.thMax,
+    };
+    state.probeOmega = preset.probeOmega;
+    state.isLockedPin = true;
+    state.compareSplit = null;
+
+    refreshProbeAndUI(true, evaluateGuide);
+    startAtlasRender(true);
+    scheduleSettledTapestryRender();
+    flushUrlHash();
+  }
+
+  function jumpToLandmark(landmarkId: string): void {
+    const lm = getTapestryLandmark(landmarkId);
+    if (!lm) return;
+
+    state.k = lm.k;
+    state.a2 = lm.a2;
+    state.cropMode = "reference";
+    state.view = {
+      omMin: lm.zoomRange.omMin,
+      omMax: lm.zoomRange.omMax,
+      thMin: lm.zoomRange.thMin,
+      thMax: lm.zoomRange.thMax,
+    };
+    state.probeOmega = lm.omega;
+    state.isLockedPin = true;
+    state.compareSplit = null;
+
+    refreshProbeAndUI(true, true);
+    startAtlasRender(true);
+    scheduleSettledTapestryRender();
+    flushUrlHash();
+  }
+
+  function jumpNearbyForGoal(goalId: FieldGuideGoalId): void {
+    setDrawer(null);
+    state.compareSplit = null;
+
+    switch (goalId) {
+      case "calm-bridge": {
+        state.k = REF_PRESET.k;
+        state.a2 = 0;
+        state.cropMode = "reference";
+        state.view = { omMin: 0.32, omMax: 0.68, thMin: 0, thMax: 1 };
+        state.probeOmega = 0.42;
+        showToast("Framed near the central bridge — click the bright twin arches!");
+        break;
+      }
+      case "cliff-edge": {
+        state.k = REF_PRESET.k;
+        state.a2 = 0;
+        state.cropMode = "reference";
+        state.view = { omMin: 0.13, omMax: 0.28, thMin: 0, thMax: 1 };
+        state.probeOmega = 0.195;
+        showToast("Framed near the Calm Lock edge — click right at the crimson drop-off!");
+        break;
+      }
+      case "hidden-island": {
+        state.k = REF_PRESET.k;
+        state.a2 = 0;
+        state.cropMode = "reference";
+        state.view = { omMin: 0.26, omMax: 0.42, thMin: 0, thMax: 1 };
+        state.probeOmega = 0.326;
+        showToast("Zoomed past 5× — click an ivory thread inside the 1:4 or 1:3 island!");
+        break;
+      }
+      case "critical-crossing": {
+        const gentle = getUniversePreset("gentle")!;
+        applyUniversePreset(gentle, true);
+        showToast("Started in Gentle Sync — drag Pull Strength past the Critical Edge!");
+        return;
+      }
+      case "shatter-bridge": {
+        state.k = 1.65;
+        state.a2 = 0;
+        state.cropMode = "full";
+        state.view = { omMin: 0.3, omMax: 0.7, thMin: 0, thMax: 1 };
+        state.probeOmega = 0.4;
+        showToast("Switched to Fractured Bridge — click the split center band!");
+        break;
+      }
+    }
+
+    state.isLockedPin = true;
+    refreshProbeAndUI(true, true);
+    startAtlasRender(true);
+    scheduleSettledTapestryRender();
+    flushUrlHash();
+  }
+
+  function restoreBookmark(bm: DogfoodBookmark): void {
+    const clean = sanitizeSimUrlState(bm.state);
+    state.k = clean.k;
+    state.a2 = clean.a2;
+    state.view = {
+      omMin: clean.omMin,
+      omMax: clean.omMax,
+      thMin: clean.thMin,
+      thMax: clean.thMax,
+    };
+    state.probeOmega = clean.probeOmega;
+    state.cropMode = clean.cropMode ?? "full";
+    if (typeof clean.mathLens === "boolean") {
+      state.mathLens = clean.mathLens;
+    }
+    state.isLockedPin = true;
+    state.compareSplit = null;
+
+    setDrawer(null);
+    refreshProbeAndUI(true, true);
+    startAtlasRender(true);
+    scheduleSettledTapestryRender();
+    flushUrlHash();
+    showToast(`Restored: ${bm.title}`);
+  }
+
+  function saveMoment(noteText: string): void {
+    const desc = describeProbe(currentProbe);
+    const pace = describePaceZone(
+      currentProbe.omega,
+      currentProbe.k,
+      currentProbe.windingNum,
+      currentProbe.windingDen,
+    );
+    const stage = describePullStage(state.k);
+    const title = `${pace.zoneName} · ${desc.badge}`;
+    const conceptualSummary = `${stage.label} · ${pace.ratioText} · ${formatZoom(getZoomFactor())} — ${desc.headline}`;
+
+    dogfoodStore.add({
+      title,
+      note: noteText,
+      conceptualSummary,
+      state: buildSimUrlState(),
+    });
+    renderBookmarksUI();
+    showToast("Saved current moment to Field Notes.");
+  }
+
+  async function copyShareLink(): Promise<void> {
+    flushUrlHash();
+    const url = window.location.href;
+    const copied = await copyTextToClipboard(url);
+    showToast(
+      copied
+        ? "Shareable state link copied to clipboard."
+        : "URL updated in address bar — copy directly from your browser.",
+    );
+  }
+
+  function resetView(): void {
+    if (state.cropMode === "reference") {
+      state.view = {
+        omMin: REF_OM_MIN,
+        omMax: REF_OM_MAX,
+        thMin: 0,
+        thMax: 1,
+      };
+    } else {
+      state.view = {
+        omMin: 0,
+        omMax: 1,
+        thMin: 0,
+        thMax: 1,
+      };
+    }
+    syncControlStates();
+    overlayDirty = true;
+    scheduleSettledTapestryRender();
+    flushUrlHash();
+  }
+
+  function resetUniverse(): void {
+    const targetPreset =
+      state.universeId !== "custom"
+        ? getUniversePreset(state.universeId) ?? REF_PRESET
+        : REF_PRESET;
+    applyUniversePreset(targetPreset, false);
+    showToast(`Reset universe to ${targetPreset.name}.`);
+  }
+
+  function getPlotScalePerPixel(): { omPerPx: number; thPerPx: number } {
+    const w = Math.max(2, stageCssW);
+    const h = Math.max(2, stageCssH);
+    const a = renderer.screenToCoords(w * 0.25, h * 0.25, state.view);
+    const b = renderer.screenToCoords(w * 0.75, h * 0.75, state.view);
+    const dOm = b.omega - a.omega;
+    const dTh = a.theta - b.theta;
+    const omSpan = Math.max(1e-6, state.view.omMax - state.view.omMin);
+    const thSpan = Math.max(1e-6, state.view.thMax - state.view.thMin);
+    return {
+      omPerPx: dOm > 1e-9 ? dOm / (w * 0.5) : omSpan / w,
+      thPerPx: dTh > 1e-9 ? dTh / (h * 0.5) : thSpan / h,
+    };
+  }
+
+  function panViewByPixels(dx: number, dy: number): void {
+    const { omPerPx, thPerPx } = getPlotScalePerPixel();
+    const omSpan = state.view.omMax - state.view.omMin;
+    const thSpan = state.view.thMax - state.view.thMin;
+
+    let omMin = state.view.omMin - dx * omPerPx;
+    let omMax = omMin + omSpan;
+    if (omMin < 0) {
+      omMin = 0;
+      omMax = omSpan;
+    } else if (omMax > 1) {
+      omMax = 1;
+      omMin = 1 - omSpan;
+    }
+
+    let thMin = state.view.thMin + dy * thPerPx;
+    let thMax = thMin + thSpan;
+    if (thMin < 0) {
+      thMin = 0;
+      thMax = thSpan;
+    } else if (thMax > 1) {
+      thMax = 1;
+      thMin = 1 - thSpan;
+    }
+
+    state.view = {
+      omMin: clamp(omMin, 0, 1),
+      omMax: clamp(omMax, 0, 1),
+      thMin: clamp(thMin, 0, 1),
+      thMax: clamp(thMax, 0, 1),
+    };
+  }
+
+  function zoomAroundLocalPoint(lx: number, ly: number, spanScale: number): void {
+    const anchor = renderer.screenToCoords(lx, ly, state.view);
+    const omSpan = Math.max(1e-6, state.view.omMax - state.view.omMin);
+    const thSpan = Math.max(1e-6, state.view.thMax - state.view.thMin);
+
+    const fx = clamp((anchor.omega - state.view.omMin) / omSpan, 0, 1);
+    const fy = clamp((state.view.thMax - anchor.theta) / thSpan, 0, 1);
+
+    const minOmSpan = getBaseOmSpan() / MAX_ZOOM;
+    const minThSpan = 1.0 / MAX_ZOOM;
+
+    const newOmSpan = clamp(omSpan * spanScale, minOmSpan, 1.0);
+    const newThSpan = clamp(thSpan * spanScale, minThSpan, 1.0);
+
+    let newOmMin = anchor.omega - fx * newOmSpan;
+    let newOmMax = newOmMin + newOmSpan;
+    if (newOmMin < 0) {
+      newOmMin = 0;
+      newOmMax = newOmSpan;
+    } else if (newOmMax > 1) {
+      newOmMax = 1;
+      newOmMin = 1 - newOmSpan;
+    }
+
+    let newThMax = anchor.theta + fy * newThSpan;
+    let newThMin = newThMax - newThSpan;
+    if (newThMin < 0) {
+      newThMin = 0;
+      newThMax = newThSpan;
+    } else if (newThMax > 1) {
+      newThMax = 1;
+      newThMin = 1 - newThSpan;
+    }
+
+    state.view = {
+      omMin: clamp(newOmMin, 0, 1),
+      omMax: clamp(newOmMax, 0, 1),
+      thMin: clamp(newThMin, 0, 1),
+      thMax: clamp(newThMax, 0, 1),
+    };
+  }
+
+  function clientToStageLocal(clientX: number, clientY: number): {
+    lx: number;
+    ly: number;
+  } {
+    const rect = tapestryStage.getBoundingClientRect();
+    return {
+      lx: clientX - rect.left,
+      ly: clientY - rect.top,
+    };
+  }
+
+  // Interactive 2D Universe Atlas panel
+  const atlasPanel = new UniverseAtlasPanel(
+    atlasCanvas,
+    (omega: number, k: number, dragging: boolean) => {
+      state.probeOmega = clamp(omega, 0, 1);
+      state.k = clamp(Math.round(k * 200) / 200, ATLAS_K_MIN, ATLAS_K_MAX);
+      state.isLockedPin = true;
+
+      refreshProbeAndUI(true, true);
+      if (dragging) {
+        scheduleInteractiveTapestryRender();
+      } else {
+        scheduleSettledTapestryRender();
+        flushUrlHash();
+      }
+    },
+  );
+
+  // Interactive Tapestry gesture controller
+  const stageGesture = new SurfaceGestureController(tapestryStage, {
+    shouldIgnoreTarget: (target) => {
+      if (!(target instanceof Element)) return false;
+      return (
+        target.closest('[data-gesture-ignore="true"], button, input, a, label') !==
+        null
+      );
+    },
+    onStart: (clientX) => {
+      if (state.compareSplit !== null) {
+        const { lx } = clientToStageLocal(clientX, 0);
+        const dividerX = state.compareSplit * stageCssW;
+        if (Math.abs(lx - dividerX) <= 18) {
+          draggingCompareDivider = true;
+          return;
+        }
+      }
+      draggingCompareDivider = false;
+    },
+    onDrag: (info: DragMoveInfo) => {
+      if (draggingCompareDivider) {
+        const { lx } = clientToStageLocal(info.clientX, info.clientY);
+        state.compareSplit = clamp(lx / Math.max(1, stageCssW), 0.05, 0.95);
+        syncControlStates();
+        overlayDirty = true;
+        return;
+      }
+
+      panViewByPixels(info.dx, info.dy);
+      overlayDirty = true;
+      scheduleInteractiveTapestryRender();
+      scheduleUrlHashSync();
+    },
+    onPinchPan: (cdx, cdy, scale, cx, cy) => {
+      draggingCompareDivider = false;
+      const { lx, ly } = clientToStageLocal(cx, cy);
+      if (Number.isFinite(scale) && scale > 0.1 && scale < 10) {
+        zoomAroundLocalPoint(lx, ly, 1 / scale);
+      }
+      panViewByPixels(cdx, cdy);
+      overlayDirty = true;
+      evaluateFieldGuideProgress();
+      scheduleInteractiveTapestryRender();
+      scheduleUrlHashSync();
+    },
+    onWheel: (info: WheelGestureInfo) => {
+      const { lx, ly } = clientToStageLocal(info.clientX, info.clientY);
+      const factor = info.isPinch ? 0.0085 : 0.0018;
+      const spanScale = Math.exp(clamp(info.deltaY * factor, -0.65, 0.65));
+      zoomAroundLocalPoint(lx, ly, spanScale);
+      overlayDirty = true;
+      evaluateFieldGuideProgress();
+      scheduleInteractiveTapestryRender();
+      scheduleUrlHashSync();
+    },
+    onTap: (clientX, clientY) => {
+      const { lx, ly } = clientToStageLocal(clientX, clientY);
+      const overlayOpts = getOverlayOptions();
+      if (overlayOpts.showLandmarks) {
+        const hitId = renderer.hitTestLandmark(lx, ly, overlayOpts);
+        if (hitId) {
+          jumpToLandmark(hitId);
+          return;
+        }
+      }
+      const coords = renderer.screenToCoords(lx, ly, state.view);
+      state.probeOmega = clamp(coords.omega, 0, 1);
+      state.isLockedPin = true;
+      refreshProbeAndUI(true, true);
+      scheduleUrlHashSync();
+    },
+    onDoubleClick: () => {
+      resetView();
+    },
+    onEnd: () => {
+      if (draggingCompareDivider) {
+        draggingCompareDivider = false;
+        return;
+      }
+      scheduleSettledTapestryRender();
+      flushUrlHash();
+    },
+  });
+
+  // Live hover ghost hairline & unlocked live hover preview
+  tapestryStage.addEventListener("pointermove", (ev: PointerEvent) => {
+    if (ev.pointerType === "touch" || stageGesture.isDragging() || draggingCompareDivider) {
+      return;
+    }
+    if (
+      ev.target instanceof Element &&
+      ev.target.closest('[data-gesture-ignore="true"], button, input')
+    ) {
+      if (state.hoverOmega !== null) {
+        state.hoverOmega = null;
+        overlayDirty = true;
+      }
+      tapestryStage.classList.remove("is-landmark-hover", "is-compare-hover");
+      return;
+    }
+
+    const { lx, ly } = clientToStageLocal(ev.clientX, ev.clientY);
+    const nearDivider =
+      state.compareSplit !== null &&
+      Math.abs(lx - state.compareSplit * stageCssW) <= 16;
+    tapestryStage.classList.toggle("is-compare-hover", nearDivider);
+
+    const overlayOpts = getOverlayOptions();
+    const hitLandmark =
+      !nearDivider &&
+      overlayOpts.showLandmarks &&
+      renderer.hitTestLandmark(lx, ly, overlayOpts) !== null;
+    tapestryStage.classList.toggle("is-landmark-hover", hitLandmark);
+
+    const coords = renderer.screenToCoords(lx, ly, state.view);
+    const omega = clamp(coords.omega, 0, 1);
+    state.hoverOmega = omega;
+    overlayDirty = true;
+
+    if (!state.isLockedPin) {
+      state.probeOmega = omega;
+      refreshProbeAndUI(true, true);
+    }
+  });
+
+  tapestryStage.addEventListener("pointerleave", () => {
+    state.hoverOmega = null;
+    tapestryStage.classList.remove("is-landmark-hover", "is-compare-hover");
+    overlayDirty = true;
+  });
+
+  // Top bar & preset controls
+  for (const btn of presetButtons) {
+    btn.addEventListener("click", () => {
+      const preset = getUniversePreset(btn.dataset.presetId ?? "");
+      if (preset) {
+        applyUniversePreset(preset, true);
+      }
+    });
+  }
+
+  for (const chip of landmarkButtons) {
+    chip.addEventListener("click", () => {
+      const id = chip.dataset.landmarkId;
+      if (id) {
+        jumpToLandmark(id);
+      }
+    });
+  }
+
+  btnMathLens.addEventListener("click", () => {
+    state.mathLens = !state.mathLens;
+    renderConceptCard();
+    syncControlStates();
+    overlayDirty = true;
+    probesDirty = true;
+    atlasDirty = true;
+    scheduleUrlHashSync();
+  });
+
+  btnFieldGuide.addEventListener("click", () => {
+    setDrawer(state.activeDrawer === "guide" ? null : "guide");
+  });
+
+  btnFieldNotes.addEventListener("click", () => {
+    setDrawer(state.activeDrawer === "notes" ? null : "notes");
+  });
+
+  btnCloseGuide.addEventListener("click", () => setDrawer(null));
+  btnCloseNotes.addEventListener("click", () => setDrawer(null));
+  drawerBackdrop.addEventListener("click", () => setDrawer(null));
+
+  btnResetGuide.addEventListener("click", () => {
+    const resetState = fieldGuide.reset();
+    renderFieldGuideUI(resetState);
+    showToast("Field Guide progress reset.");
+  });
+
+  // Stage HUD quick actions
+  btnCropMode.addEventListener("click", () => {
+    state.cropMode = state.cropMode === "reference" ? "full" : "reference";
+    if (state.cropMode === "full") {
+      state.compareSplit = null;
+    }
+    resetView();
+  });
+
+  btnCompareRef.addEventListener("click", () => {
+    if (state.compareSplit !== null) {
+      state.compareSplit = null;
+      syncControlStates();
+      overlayDirty = true;
+      return;
+    }
+
+    const needsRefAlign =
+      Math.abs(state.k - REF_PRESET.k) > 0.002 ||
+      Math.abs(state.a2) > 0.002 ||
+      Math.abs(state.view.omMin - REF_OM_MIN) > 0.002 ||
+      Math.abs(state.view.omMax - REF_OM_MAX) > 0.002 ||
+      Math.abs(state.view.thMin) > 0.002 ||
+      Math.abs(state.view.thMax - 1) > 0.002;
+
+    if (needsRefAlign) {
+      state.k = REF_PRESET.k;
+      state.a2 = 0;
+      state.cropMode = "reference";
+      state.view = {
+        omMin: REF_OM_MIN,
+        omMax: REF_OM_MAX,
+        thMin: 0,
+        thMax: 1,
+      };
+      refreshProbeAndUI(true, false);
+      startAtlasRender(true);
+      scheduleSettledTapestryRender();
+    }
+
+    state.compareSplit = 0.5;
+    syncControlStates();
+    overlayDirty = true;
+    flushUrlHash();
+  });
+
+  compareSplitInput.addEventListener("input", () => {
+    const v = Number(compareSplitInput.value);
+    if (Number.isFinite(v)) {
+      state.compareSplit = clamp(v, 0.05, 0.95);
+      compareSplitReadout.textContent = `${Math.round(state.compareSplit * 100)}%`;
+      overlayDirty = true;
+    }
+  });
+
+  btnResetView.addEventListener("click", () => {
+    resetView();
+  });
+
+  btnResetUniverse.addEventListener("click", () => {
+    resetUniverse();
+  });
+
+  btnQuickBookmark.addEventListener("click", () => {
+    saveMoment("");
+  });
+
+  btnQuickCopyLink.addEventListener("click", () => {
+    void copyShareLink();
+  });
+
+  btnPinMode.addEventListener("click", () => {
+    state.isLockedPin = !state.isLockedPin;
+    syncControlStates();
+    overlayDirty = true;
+  });
+
+  // Direct Control Dock sliders
+  sliderPull.addEventListener("input", () => {
+    const nextK = Number(sliderPull.value);
+    if (!Number.isFinite(nextK)) return;
+    state.k = clamp(nextK, ATLAS_K_MIN, ATLAS_K_MAX);
+    refreshProbeAndUI(true, true);
+    scheduleInteractiveTapestryRender();
+    scheduleUrlHashSync();
+  });
+
+  sliderPull.addEventListener("change", () => {
+    scheduleSettledTapestryRender();
+    flushUrlHash();
+  });
+
+  sliderTilt.addEventListener("input", () => {
+    const nextA2 = Number(sliderTilt.value);
+    if (!Number.isFinite(nextA2)) return;
+    state.a2 = clamp(nextA2, -0.45, 0.45);
+    refreshProbeAndUI(true, true);
+    scheduleInteractiveTapestryRender();
+    startAtlasRender(false);
+    scheduleUrlHashSync();
+  });
+
+  sliderTilt.addEventListener("change", () => {
+    scheduleSettledTapestryRender();
+    startAtlasRender(true);
+    flushUrlHash();
+  });
+
+  // Live Beat Probe controls
+  btnPlayPause.addEventListener("click", () => {
+    state.isPaused = !state.isPaused;
+    syncControlStates();
+  });
+
+  btnStepBeat.addEventListener("click", () => {
+    currentTwin = wasm.stepTwin(1);
+    probesDirty = true;
+  });
+
+  btnNudgeTwin.addEventListener("click", () => {
+    currentTwin = wasm.resetTwin(state.probeOmega, state.k, state.a2, TWIN_EPS0);
+    probesDirty = true;
+  });
+
+  // Field Notes drawer actions
+  noteComposeForm.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    saveMoment(noteInput.value);
+    noteInput.value = "";
+  });
+
+  btnDrawerCopyLink.addEventListener("click", () => {
+    void copyShareLink();
+  });
+
+  btnExportJson.addEventListener("click", () => {
+    const json = dogfoodStore.exportJson(true);
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "phase-lock-field-notes.json";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    showToast("Exported Team Field Notes JSON.");
+  });
+
+  // URL hash external navigation support
+  window.addEventListener("hashchange", () => {
+    const next = buildInitialState(window.location.hash);
+    state.universeId = next.universeId;
+    state.k = next.k;
+    state.a2 = next.a2;
+    state.view = next.view;
+    state.probeOmega = next.probeOmega;
+    state.cropMode = next.cropMode;
+    state.mathLens = next.mathLens;
+    state.isLockedPin = true;
+    state.compareSplit = null;
+
+    refreshProbeAndUI(true, false);
+    startAtlasRender(true);
+    scheduleSettledTapestryRender();
+  });
+
+  // Keyboard shortcuts (ignored cleanly while typing in text inputs)
+  window.addEventListener("keydown", (ev: KeyboardEvent) => {
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    const target = ev.target;
+    const isTypingTarget =
+      target instanceof HTMLTextAreaElement ||
+      target instanceof HTMLSelectElement ||
+      (target instanceof HTMLInputElement && target.type !== "range") ||
+      (target instanceof HTMLElement && target.isContentEditable);
+
+    if (ev.key === "Escape") {
+      if (state.activeDrawer !== null) {
+        ev.preventDefault();
+        setDrawer(null);
+      }
+      return;
+    }
+
+    if (isTypingTarget) return;
+
+    if (ev.code === "Space") {
+      if (target instanceof HTMLButtonElement) return;
+      ev.preventDefault();
+      state.isPaused = !state.isPaused;
+      syncControlStates();
+      return;
+    }
+
+    const key = ev.key.toLowerCase();
+    if (key === "m") {
+      ev.preventDefault();
+      state.mathLens = !state.mathLens;
+      renderConceptCard();
+      syncControlStates();
+      overlayDirty = true;
+      probesDirty = true;
+      atlasDirty = true;
+      scheduleUrlHashSync();
+    } else if (key === "g") {
+      ev.preventDefault();
+      setDrawer(state.activeDrawer === "guide" ? null : "guide");
+    } else if (key === "n") {
+      ev.preventDefault();
+      setDrawer(state.activeDrawer === "notes" ? null : "notes");
+    } else if (key === "r") {
+      ev.preventDefault();
+      resetView();
+    }
+  });
+
+  // Responsive canvas sizing via ResizeObserver
+  let lastStageW = 0;
+  let lastStageH = 0;
+
+  function syncCanvasSizes(triggerTapestryRender: boolean): void {
+    const sW = Math.max(1, Math.round(tapestryStage.clientWidth));
+    const sH = Math.max(1, Math.round(tapestryStage.clientHeight));
+    if (sW !== lastStageW || sH !== lastStageH) {
+      lastStageW = sW;
+      lastStageH = sH;
+      stageCssW = sW;
+      stageCssH = sH;
+      renderer.resize(sW, sH);
+      overlayDirty = true;
+      if (triggerTapestryRender) {
+        scheduleSettledTapestryRender();
+      }
+    }
+
+    const aRect = atlasCanvas.parentElement?.getBoundingClientRect();
+    if (aRect && aRect.width > 1 && aRect.height > 1) {
+      atlasPanel.resize(Math.round(aRect.width), Math.round(aRect.height));
+      atlasDirty = true;
+    }
+
+    const bRect = beatClockCanvas.parentElement?.getBoundingClientRect();
+    if (bRect && bRect.width > 1 && bRect.height > 1) {
+      beatClock.resize(Math.round(bRect.width), Math.round(bRect.height));
+      probesDirty = true;
+    }
+
+    const fRect = foldingCurveCanvas.parentElement?.getBoundingClientRect();
+    if (fRect && fRect.width > 1 && fRect.height > 1) {
+      foldingCurve.resize(Math.round(fRect.width), Math.round(fRect.height));
+      probesDirty = true;
+    }
+  }
+
+  const resizeObserver = new ResizeObserver(() => {
+    syncCanvasSizes(true);
+  });
+  resizeObserver.observe(tapestryStage);
+  if (atlasCanvas.parentElement) resizeObserver.observe(atlasCanvas.parentElement);
+  if (beatClockCanvas.parentElement) {
+    resizeObserver.observe(beatClockCanvas.parentElement);
+  }
+  if (foldingCurveCanvas.parentElement) {
+    resizeObserver.observe(foldingCurveCanvas.parentElement);
+  }
+
+  // Initial synchronous UI sync & render kickoff
+  syncCanvasSizes(false);
+  renderFieldGuideUI(fieldGuide.getState());
+  renderBookmarksUI();
+  refreshProbeAndUI(true, false);
+  startAtlasRender(true);
+  scheduleSettledTapestryRender();
+
+  // Main animation & progressive refinement loop
+  let lastFrameMs = performance.now();
+  let beatAccumulatorSec = 0;
+
+  function frame(nowMs: number): void {
+    const dtSec = clamp((nowMs - lastFrameMs) / 1000, 0, 0.1);
+    lastFrameMs = nowMs;
+
+    // 1. Progressive Ultra-HD tapestry refinement
+    if (renderer.isRefining()) {
+      renderer.tickRefinement(wasm);
+      overlayDirty = true;
+      if (!renderer.isRefining()) {
+        updateLiveStatusPill();
+      }
+    }
+
+    // 2. Progressive 2D Atlas refinement
+    if (atlasRemainingRows > 0) {
+      atlasRemainingRows = wasm.stepAtlas(ATLAS_ROWS_PER_FRAME);
+      atlasDirty = true;
+    }
+
+    // 3. Live beat clock & twin-walker stepping when unpaused
+    if (!state.isPaused) {
+      pulsePhase = (pulsePhase + dtSec * 0.45) % 1;
+      beatAccumulatorSec += dtSec;
+      let steps = 0;
+      while (beatAccumulatorSec >= BEAT_STEP_INTERVAL_SEC && steps < 4) {
+        beatAccumulatorSec -= BEAT_STEP_INTERVAL_SEC;
+        steps += 1;
+      }
+      if (steps > 0) {
+        currentTwin = wasm.stepTwin(steps);
+      }
+      overlayDirty = true;
+      probesDirty = true;
+      atlasDirty = true;
+    }
+
+    // 4. Present canvases cleanly when dirty
+    if (overlayDirty) {
+      renderer.drawOverlay(getOverlayOptions());
+      overlayDirty = false;
+    }
+
+    if (probesDirty) {
+      beatClock.render(currentProbe, currentTwin, state.mathLens, pulsePhase);
+      foldingCurve.render(currentProbe, currentTwin, state.mathLens);
+      probesDirty = false;
+    }
+
+    if (atlasDirty) {
+      const atlasBuffers = wasm.getAtlasBuffers();
+      if (atlasBuffers.width > 0 && atlasBuffers.height > 0) {
+        atlasPanel.render(
+          atlasBuffers,
+          state.probeOmega,
+          state.k,
+          ATLAS_K_MIN,
+          ATLAS_K_MAX,
+          state.mathLens,
+          pulsePhase,
+        );
+      }
+      atlasDirty = false;
+    }
+
+    window.requestAnimationFrame(frame);
+  }
+
+  window.requestAnimationFrame(frame);
+
+  // Clean teardown on page unload
+  window.addEventListener("beforeunload", () => {
+    resizeObserver.disconnect();
+    stageGesture.destroy();
+    atlasPanel.destroy();
+    wasm.dispose();
+  });
+}
+
+void boot();
