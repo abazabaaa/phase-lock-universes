@@ -37,7 +37,7 @@ import {
 import { BeatClockPanel } from "./panels/beatClockPanel";
 import { FoldingCurvePanel } from "./panels/foldingCurvePanel";
 import { UniverseAtlasPanel } from "./panels/universeAtlasPanel";
-import { loadReferenceAtlas, REFERENCE_ATLAS } from "./referenceAtlas";
+import { createAtlasScrubber, loadReferenceAtlas, REFERENCE_ATLAS } from "./referenceAtlas";
 import { isReferenceTapestry } from "./referenceTapestry";
 import {
   TapestryRenderer,
@@ -402,6 +402,7 @@ async function boot(): Promise<void> {
 
   renderer.setWorkers(new TapestryWorkerPool(module));
   const atlasWorker = new AtlasWorkerClient(module);
+  const atlasScrubber = createAtlasScrubber(assetBase);
   const activeBackend = await backendReady;
   updateBackendBadge(activeBackend);
 
@@ -446,6 +447,7 @@ async function boot(): Promise<void> {
   const sliderPointers = new Set<number>();
   let sliderNeedsSettle = false;
   let tiltNeedsSettle = false;
+  let tiltPreviewDirty = false;
   let sliderAtlasTarget: number | null = null;
   let hashDebounceTimer: number | null = null;
   let draggingCompareDivider = false;
@@ -1796,6 +1798,8 @@ async function boot(): Promise<void> {
     scheduleSettledTapestryRender();
     if (tiltNeedsSettle) {
       tiltNeedsSettle = false;
+      tiltPreviewDirty = false;
+      atlasScrubber.cancel();
       sliderAtlasTarget = state.a2;
     }
     flushUrlHash();
@@ -1843,6 +1847,7 @@ async function boot(): Promise<void> {
     probeRefreshPending = true;
     sliderNeedsSettle = true;
     tiltNeedsSettle = true;
+    tiltPreviewDirty = true;
     scheduleInteractiveTapestryRender("slider");
     scheduleUrlHashSync();
   });
@@ -2099,6 +2104,13 @@ async function boot(): Promise<void> {
       updateLiveStatusPill();
     }
 
+    if (tiltPreviewDirty) {
+      tiltPreviewDirty = false;
+      const a2 = state.a2;
+      void atlasScrubber.preview(a2).then((frame) => {
+        if (frame && tiltNeedsSettle && a2 === state.a2 && isEngineReady()) presentAtlas(frame);
+      });
+    }
     if (sliderAtlasTarget !== null && !renderer.isRefining()) {
       const target = sliderAtlasTarget;
       sliderAtlasTarget = null;
@@ -2189,6 +2201,7 @@ async function boot(): Promise<void> {
     window.removeEventListener("pointerup", endSliderPointer, true);
     window.removeEventListener("pointercancel", endSliderPointer, true);
     window.removeEventListener("blur", endSliderDrag);
+    atlasScrubber.cancel();
     resizeObserver.disconnect();
     stageGesture.destroy();
     atlasPanel.destroy();
