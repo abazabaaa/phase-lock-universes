@@ -221,11 +221,20 @@ function describeTiltPhrase(a2: number): string {
   return ` A ${direction} double-pulse tilt reshapes each cycle's peaks and valleys across the ring.`;
 }
 
-function formatFixed(value: number, digits: number): string {
+/** Slider resolution for Pull Strength (K) and Pulse Tilt (a2), matching `step` in `web/index.html`. */
+export const K_STEP = 0.0005;
+export const A2_STEP = 0.001;
+
+/** Decimal places that tell adjacent slider steps apart. */
+const stepDigits = (step: number): number => Math.ceil(-Math.log10(step) - 1e-9);
+export const K_DIGITS = stepDigits(K_STEP);
+export const A2_DIGITS = stepDigits(A2_STEP);
+
+export function formatFixed(value: number, digits: number): string {
   return Number.isFinite(value) ? value.toFixed(digits) : "unresolved";
 }
 
-function formatSigned(value: number, digits: number): string {
+export function formatSigned(value: number, digits: number): string {
   if (!Number.isFinite(value)) return "unresolved";
   const rounded = Object.is(value, -0) ? 0 : value;
   const sign = rounded >= 0 ? "+" : "";
@@ -773,18 +782,18 @@ export function describeMathLens(sample: ProbeSample): MathLensSheet {
     } else {
       kRegime = "subcritical, smooth (min f'(θ) > 0 with tilt)";
     }
-  } else if (isFolded || sample.k > 1.001) {
+  } else if (sample.k > 1) {
     kRegime = "supercritical, K > 1";
-  } else if (sample.k < 0.999) {
+  } else if (sample.k < 1) {
     kRegime = "subcritical, K < 1";
   } else {
     kRegime = "critical, K = 1";
   }
-  const kLabel = `K = ${formatFixed(sample.k, 4)} (${kRegime})`;
+  const kLabel = `K = ${formatFixed(sample.k, K_DIGITS)} (${kRegime})`;
 
   const a2Label = hasTilt
-    ? `a2 = ${formatSigned(sample.a2, 3)} (2nd-harmonic double-pulse wave shaping)`
-    : `a2 = ${formatSigned(tilt, 3)} (symmetric pure sine pulse)`;
+    ? `a2 = ${formatSigned(sample.a2, A2_DIGITS)} (2nd-harmonic double-pulse wave shaping)`
+    : `a2 = ${formatSigned(tilt, A2_DIGITS)} (symmetric pure sine pulse)`;
 
   let stretchRateLabel: string;
   if (!Number.isFinite(sample.lyapunov)) {
@@ -835,7 +844,7 @@ export function describeMathLens(sample: ProbeSample): MathLensSheet {
   if (isFolded) {
     foldExplanation =
       "Since min f'(θ) < 0, the circle map reverses slope on an interval and is no longer invertible (not a diffeomorphism). Critical points where f'(θ) = 0 fold phase intervals onto themselves, letting Arnold tongues overlap and triggering period-doubling and chaos.";
-  } else if (minSlopeFinite && sample.minSlope <= 0.05) {
+  } else if (minSlopeFinite && (hasTilt ? sample.minSlope <= 0.05 : sample.k === 1)) {
     foldExplanation = hasTilt
       ? "Since min f'(θ) ≈ 0, the tilted return curve flattens to a horizontal tangent without reversing slope. Circular order is still preserved, right on the critical threshold before folding begins."
       : "Since min f'(θ) ≈ 0, the return curve flattens into a horizontal cubic inflection point (at K = 1, a2 = 0, both f'(0) = 0 and f''(0) = 0). Order is still preserved, right on the critical threshold before folding begins.";

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   BOOKMARKS_STORAGE_KEY,
@@ -14,7 +15,11 @@ import {
   type StorageLike,
 } from "../src/fieldGuide";
 import {
+  A2_DIGITS,
+  A2_STEP,
   GOLDEN_MEAN_OMEGA,
+  K_DIGITS,
+  K_STEP,
   TAPESTRY_LANDMARKS,
   UNIVERSE_PRESETS,
   computeMinSlope,
@@ -657,6 +662,13 @@ describe("Optional Calc 2/3 Math Lens (describeMathLens)", () => {
     expect(criticalSheet.foldExplanation).toContain("cubic inflection");
   });
 
+  it("distinguishes the untilted slider steps immediately above and below the critical pull", () => {
+    const label = (k: number) => describeMathLens(makeProbe({ k, a2: 0, minSlope: 1 - k, hasFold: k > 1 }));
+    expect(label(1 - K_STEP).kLabel).toContain("subcritical, K < 1");
+    expect(label(1 - K_STEP).foldExplanation).toContain("strictly increasing");
+    expect(label(1 + K_STEP).kLabel).toContain("supercritical, K > 1");
+  });
+
   it("reports unresolved metrics honestly without fabricating 0.000", () => {
     const unresolved = describeMathLens(
       makeProbe({
@@ -956,6 +968,14 @@ describe("DogfoodStore bookmarks, cross-tab safety & bidirectional URL hash code
     expect(SIM_STATE_BOUNDS.a2Min).toBe(-0.45);
     expect(SIM_STATE_BOUNDS.a2Max).toBe(0.45);
     expect(SIM_STATE_BOUNDS.minSpan).toBe(0.0005); // exact 2000x zoom cap
+  });
+
+  it("keeps slider steps and readout digits in step with index.html", () => {
+    const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+    const step = (id: string) => Number(html.match(new RegExp(`id="${id}"[^>]*?step="([^"]+)"`))?.[1]);
+    expect(step("slider-pull")).toBe(K_STEP);
+    expect(step("slider-tilt")).toBe(A2_STEP);
+    expect([K_STEP, K_DIGITS, A2_STEP, A2_DIGITS]).toEqual([0.0005, 4, 0.001, 3]);
   });
 
   it("supports bookmarks CRUD, persistence across reload, and structured JSON export", () => {

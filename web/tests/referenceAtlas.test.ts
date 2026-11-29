@@ -1,73 +1,123 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { setImmediate } from "node:timers/promises";
 import { createAtlasScrubber } from "../src/referenceAtlas";
 import { loadRasterAsset } from "../src/referenceRaster";
 
 vi.mock("../src/referenceRaster", () => ({ loadRasterAsset: vi.fn() }));
-
 const load = vi.mocked(loadRasterAsset);
-
-function raster(red: number): Uint8ClampedArray<ArrayBuffer> {
-  return new Uint8ClampedArray([red, 15, 20, 255]);
-}
+const raster = (red: number) => new Uint8ClampedArray([red, 15, 20, 255]);
 
 function pendingRaster() {
-  let resolve!: (frame: Uint8ClampedArray<ArrayBuffer>) => void;
-  const promise = new Promise<Uint8ClampedArray<ArrayBuffer>>((done) => { resolve = done; });
-  return { promise, resolve };
+  let resolve!: (frame: Uint8ClampedArray<ArrayBuffer> | null) => void;
+  const promise = new Promise<Uint8ClampedArray<ArrayBuffer> | null>((done) => { resolve = done; });
+  load.mockReturnValueOnce(promise);
+  return resolve;
+}
+
+function setup() {
+  const shown: number[] = [];
+  const atlas = createAtlasScrubber("/app/", frame => shown.push(frame.rgba[0]!));
+  return { atlas, shown };
 }
 
 describe("fine Atlas slider preview", () => {
   beforeEach(() => load.mockReset());
 
-  it("fills a fine step from coalesced .01 anchors and suppresses older results", async () => {
+  it("blends just the latest fine position when both anchors arrive", async () => {
     const low = pendingRaster();
     const high = pendingRaster();
-    load.mockReturnValueOnce(low.promise).mockReturnValueOnce(high.promise);
-    const atlas = createAtlasScrubber("/app/");
-
-    const older = atlas.preview(0.351);
-    const latest = atlas.preview(0.355);
-    expect(load.mock.calls.map(([path]) => path)).toEqual([
-      "/app/wasm/reference-atlas-80.bin",
-      "/app/wasm/reference-atlas-81.bin",
+    const { atlas, shown } = setup();
+    atlas.preview(0.351);
+    atlas.preview(0.355);
+    expect(load.mock.calls.map(([url]) => url)).toEqual([
+      "/app/wasm/reference-atlas-80.bin", "/app/wasm/reference-atlas-81.bin",
     ]);
-
-    low.resolve(raster(20));
-    high.resolve(raster(100));
-    expect(await older).toBeNull();
-    expect((await latest)?.rgba).toEqual(raster(60));
-    expect((await atlas.preview(0.359))?.rgba).toEqual(raster(92));
+    low(raster(20));
+    high(raster(100));
+    await setImmediate();
+    atlas.preview(0.359);
+    expect(shown).toEqual([60, 92]);
     expect(load).toHaveBeenCalledTimes(2);
   });
 
-  it("uses exact anchors directly and keeps a cached neighbor while fetching the other", async () => {
-    const high = pendingRaster();
-    load.mockResolvedValueOnce(raster(20)).mockReturnValueOnce(high.promise);
-    const atlas = createAtlasScrubber("/");
-
-    expect((await atlas.preview(0.29))?.rgba).toEqual(raster(20));
-    expect(load.mock.calls.map(([path]) => path)).toEqual(["/wasm/reference-atlas-74.bin"]);
-    expect((await atlas.preview(0.291))?.rgba).toEqual(raster(20));
-
-    const anchor = atlas.preview(0.30);
-    high.resolve(raster(100));
-    expect((await anchor)?.rgba).toEqual(raster(100));
-    expect((await atlas.preview(0.293))?.rgba).toEqual(raster(44));
+  it("presents only the near anchor, then fills in the held position without another input", async () => {
+    const { atlas, shown } = setup();
+    load.mockResolvedValueOnce(raster(20));
+    await atlas.exact(0.29);
+    const upper = pendingRaster();
+    atlas.preview(0.291);
+    atlas.preview(0.298);
+    expect(shown).toEqual([20]);
+    upper(raster(100));
+    await setImmediate();
+    expect(shown).toEqual([20, 84]);
+    expect((await atlas.exact(0.30))?.rgba).toEqual(raster(100));
+    expect(await atlas.exact(0.298)).toBeNull();
+    expect(load).toHaveBeenCalledTimes(2);
   });
 
-  it("aborts outstanding preview loads on release and misses safely", async () => {
+  it("finishes one pair during a fast sweep, skips intervening downloads and catches up", async () => {
+    const { atlas, shown } = setup();
     const low = pendingRaster();
     const high = pendingRaster();
-    load.mockReturnValueOnce(low.promise).mockReturnValueOnce(high.promise).mockResolvedValue(null);
-    const atlas = createAtlasScrubber("/");
+    atlas.preview(0.051);
+    for (const a2 of [0.082, 0.122, 0.174, 0.225]) atlas.preview(a2);
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(load.mock.calls.every(([, , signal]) => !signal?.aborted)).toBe(true);
+    const nextLow = pendingRaster();
+    const nextHigh = pendingRaster();
+    low(raster(20));
+    high(raster(100));
+    await setImmediate();
+    expect(shown).toEqual([28]);
+    expect(load.mock.calls.slice(2).map(([path]) => path)).toEqual([
+      "/app/wasm/reference-atlas-67.bin", "/app/wasm/reference-atlas-68.bin",
+    ]);
+    nextLow(raster(40));
+    nextHigh(raster(80));
+    await setImmediate();
+    expect(shown).toEqual([28, 60]);
+  });
 
-    const preview = atlas.preview(-0.001);
+  it("drops an outdated pair on reversal and suppresses previews after release", async () => {
+    const { atlas, shown } = setup();
+    const low = pendingRaster();
+    const high = pendingRaster();
+    atlas.preview(0.051);
+    atlas.preview(0.2);
+    atlas.preview(0.15);
+    const release = pendingRaster();
+    low(raster(20));
+    high(raster(100));
+    await setImmediate();
+    expect(shown).toEqual([]);
+    atlas.cancel(0.15);
+    const exact = atlas.exact(0.15);
+    release(raster(32));
+    expect((await exact)?.rgba).toEqual(raster(32));
+    await setImmediate();
+    expect(shown).toEqual([]);
+    expect(load).toHaveBeenCalledTimes(3);
+  });
+
+  it("remembers genuine misses, rejects farther lone anchors, and retries aborted loads", async () => {
+    const { atlas, shown } = setup();
+    const first = pendingRaster();
+    atlas.preview(0.35);
     atlas.cancel();
-    expect(load.mock.calls.every(([, , signal]) => signal?.aborted)).toBe(true);
-    low.resolve(raster(20));
-    high.resolve(raster(100));
-    expect(await preview).toBeNull();
-    expect(await atlas.preview(-0.001)).toBeNull();
-    expect(load).toHaveBeenCalledTimes(4);
+    expect(load.mock.calls[0]![2]?.aborted).toBe(true);
+    const retry = pendingRaster();
+    const missing = pendingRaster();
+    atlas.preview(0.359);
+    first(null);
+    retry(raster(20));
+    missing(null);
+    await setImmediate();
+    atlas.preview(0.359);
+    expect(shown).toEqual([]);
+    atlas.preview(0.351);
+    expect(shown).toEqual([20]);
+    expect(await atlas.exact(0.36)).toBeNull();
+    expect(load).toHaveBeenCalledTimes(3);
   });
 });

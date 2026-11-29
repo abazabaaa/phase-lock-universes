@@ -22,12 +22,18 @@ import {
   type WheelGestureInfo,
 } from "./gestureController";
 import {
+  A2_DIGITS,
+  A2_STEP,
+  K_DIGITS,
+  K_STEP,
   TAPESTRY_LANDMARKS,
   UNIVERSE_PRESETS,
   describeMathLens,
   describePaceZone,
   describeProbe,
   describePullStage,
+  formatFixed,
+  formatSigned,
   getTapestryLandmark,
   getUniversePreset,
   type AccentTone,
@@ -37,7 +43,7 @@ import {
 import { BeatClockPanel } from "./panels/beatClockPanel";
 import { FoldingCurvePanel } from "./panels/foldingCurvePanel";
 import { UniverseAtlasPanel } from "./panels/universeAtlasPanel";
-import { createAtlasScrubber, loadReferenceAtlas, REFERENCE_ATLAS } from "./referenceAtlas";
+import { createAtlasScrubber, REFERENCE_ATLAS } from "./referenceAtlas";
 import { isReferenceTapestry } from "./referenceTapestry";
 import {
   TapestryRenderer,
@@ -58,7 +64,6 @@ const REF_OM_MAX = REF_PRESET.omMax;
 const REF_OM_SPAN = REF_OM_MAX - REF_OM_MIN;
 
 const { height: ATLAS_HEIGHT, kMin: ATLAS_K_MIN, kMax: ATLAS_K_MAX } = REFERENCE_ATLAS;
-const ATLAS_ASSET_CACHE_SIZE = 8;
 const ATLAS_FALLBACK_ROWS_PER_FRAME = 2;
 
 const MAX_ZOOM = 2000;
@@ -121,7 +126,8 @@ function requireEl<T extends HTMLElement>(id: string): T {
 
 function matchPresetId(k: number, a2: number): SimUniverseId {
   for (const preset of UNIVERSE_PRESETS) {
-    if (Math.abs(k - preset.k) < 0.00025 && Math.abs(a2 - preset.a2) < 0.0005) {
+    // Within half a slider step, so only the preset's own slider position matches.
+    if (Math.abs(k - preset.k) < K_STEP / 2 && Math.abs(a2 - preset.a2) < A2_STEP / 2) {
       return preset.id;
     }
   }
@@ -373,13 +379,8 @@ async function boot(): Promise<void> {
   const assetBase = metaEnv?.BASE_URL ?? "/";
   const wasmUrl = `${assetBase}wasm/circle_wasm.wasm`;
 
-  function requestAtlasAsset(a2: number) {
-    const abort = new AbortController();
-    const frame = loadReferenceAtlas(assetBase, { ...REFERENCE_ATLAS, a2 }, abort.signal);
-    return { a2, abort, frame };
-  }
-
-  let atlasAssetRequest: ReturnType<typeof requestAtlasAsset> | null = requestAtlasAsset(state.a2);
+  const atlasScrubber = createAtlasScrubber(assetBase, presentAtlas);
+  void atlasScrubber.exact(state.a2);
   const renderer = new TapestryRenderer(gpuCanvas, overlayCanvas, assetBase, updateBackendBadge);
   if (isReferenceTapestry(state.k, state.a2, state.view)) renderer.preloadReference();
   const backendReady = renderer.init();
@@ -389,7 +390,7 @@ async function boot(): Promise<void> {
     module = await CircleWasmBridge.compileFromUrl(wasmUrl);
     wasm = await CircleWasmBridge.fromModule(module);
   } catch (err) {
-    atlasAssetRequest.abort.abort();
+    atlasScrubber.cancel();
     renderer.destroy();
     const message = err instanceof Error ? err.message : String(err);
     conceptRegimeBadge.textContent = "Engine Error";
@@ -402,7 +403,6 @@ async function boot(): Promise<void> {
 
   renderer.setWorkers(new TapestryWorkerPool(module));
   const atlasWorker = new AtlasWorkerClient(module);
-  const atlasScrubber = createAtlasScrubber(assetBase);
   const activeBackend = await backendReady;
   updateBackendBadge(activeBackend);
 
@@ -438,17 +438,17 @@ async function boot(): Promise<void> {
   let atlasFrame: AtlasFrame | null = null;
   let atlasRemainingRows = 0;
   let requestedAtlasA2 = Number.NaN;
-  const atlasAssetCache = new Map<number, AtlasFrame>();
+  let lastExactAtlas: { a2: number; frame: AtlasFrame } | null = null;
+  let atlasRevision = 0;
 
   let renderRequestId: number | null = null;
   let previewSettleTimer: number | null = null;
   let tapestryMotion: TapestryMotion = "navigation";
   let probeRefreshPending = false;
-  const sliderPointers = new Set<number>();
+  const sliderPointers = new Map<number, HTMLInputElement>();
   let sliderNeedsSettle = false;
   let tiltNeedsSettle = false;
   let tiltPreviewDirty = false;
-  let sliderAtlasTarget: number | null = null;
   let hashDebounceTimer: number | null = null;
   let draggingCompareDivider = false;
   let isDisposed = false;
@@ -531,22 +531,19 @@ async function boot(): Promise<void> {
     if (!isEngineReady()) return;
     clearPreviewSettleTimer();
     tapestryMotion = mode;
-    if (mode !== "slider" || !sliderPointers.size) {
-      previewSettleTimer = window.setTimeout(() => {
-        previewSettleTimer = null;
-        if (mode === "slider") settleSliders();
-        else scheduleSettledTapestryRender(mode === "pinch");
-      }, PREVIEW_SETTLE_MS);
-    }
-    if (mode === "slider") {
-      if (renderRequestId !== null) {
-        window.cancelAnimationFrame(renderRequestId);
-        renderRequestId = null;
-      }
-      // Workers already keep only the latest pending slider value. Start before the next paint.
+    if (mode === "slider" && sliderPointers.size) {
+      // A held slider settles on release, not on a timer. Workers already keep only
+      // the latest pending slider value, so start before the next paint.
+      cancelScheduledRender();
       renderer.scheduleMotion(wasm, state.k, state.a2, state.view, mode);
       return;
     }
+    // Keyboard slider steps get here too; their `change` event settles at once.
+    previewSettleTimer = window.setTimeout(() => {
+      previewSettleTimer = null;
+      if (mode === "slider") settleSliders();
+      else scheduleSettledTapestryRender(mode === "pinch");
+    }, PREVIEW_SETTLE_MS);
     if (renderRequestId !== null) return;
     renderRequestId = window.requestAnimationFrame(() => {
       renderRequestId = null;
@@ -562,13 +559,16 @@ async function boot(): Promise<void> {
     previewSettleTimer = null;
   }
 
+  function cancelScheduledRender(): void {
+    if (renderRequestId === null) return;
+    window.cancelAnimationFrame(renderRequestId);
+    renderRequestId = null;
+  }
+
   function scheduleSettledTapestryRender(followPinch = false): void {
     if (!isEngineReady()) return;
     clearPreviewSettleTimer();
-    if (renderRequestId !== null) {
-      window.cancelAnimationFrame(renderRequestId);
-      renderRequestId = null;
-    }
+    cancelScheduledRender();
     flushPendingProbe();
     renderer.scheduleRender(wasm, state.k, state.a2, state.view, followPinch);
     overlayDirty = true;
@@ -580,41 +580,38 @@ async function boot(): Promise<void> {
     atlasDirty = true;
   }
 
-  function startAtlasRender(): void {
-    if (!isEngineReady()) return;
-    const a2 = state.a2;
-    if (a2 === requestedAtlasA2) return;
+  function presentExactAtlas(frame: AtlasFrame): void {
+    if (frame.doneRows === frame.height) lastExactAtlas = { a2: requestedAtlasA2, frame };
+    presentAtlas(frame);
+  }
 
+  /** Stop the Atlas render in flight, keeping an asset download for `keepA2`. */
+  function cancelAtlasRender(keepA2?: number): void {
     requestedAtlasA2 = Number.NaN;
     atlasRemainingRows = 0;
     atlasWorker.cancel();
-    if (atlasAssetRequest && atlasAssetRequest.a2 !== a2) {
-      atlasAssetRequest.abort.abort();
-      atlasAssetRequest = null;
-    }
+    atlasRevision++;
+    atlasScrubber.cancel(keepA2);
+  }
 
-    const cached = atlasAssetCache.get(a2);
-    if (cached) {
-      atlasAssetCache.delete(a2);
-      atlasAssetCache.set(a2, cached);
-      requestedAtlasA2 = a2;
-      presentAtlas(cached);
+  function startAtlasRender(): void {
+    if (!isEngineReady()) return;
+    const a2 = state.a2;
+    tiltPreviewDirty = false;
+    tiltNeedsSettle = false;
+    if (a2 === requestedAtlasA2) return;
+
+    cancelAtlasRender(a2);
+    requestedAtlasA2 = a2;
+    if (lastExactAtlas?.a2 === a2) {
+      presentAtlas(lastExactAtlas.frame);
       return;
     }
-
-    requestedAtlasA2 = a2;
-    const asset = atlasAssetRequest ?? requestAtlasAsset(a2);
-    atlasAssetRequest = asset;
-    void asset.frame.then((frame) => {
-      if (!isEngineReady() || atlasAssetRequest !== asset) return;
-      atlasAssetRequest = null;
+    const revision = atlasRevision;
+    void atlasScrubber.exact(a2).then((frame) => {
+      if (!isEngineReady() || revision !== atlasRevision) return;
       if (frame) {
-        atlasAssetCache.set(a2, frame);
-        if (atlasAssetCache.size > ATLAS_ASSET_CACHE_SIZE) {
-          const oldest = atlasAssetCache.keys().next();
-          if (!oldest.done) atlasAssetCache.delete(oldest.value);
-        }
-        presentAtlas(frame);
+        presentExactAtlas(frame);
         return;
       }
 
@@ -624,7 +621,7 @@ async function boot(): Promise<void> {
         wasm.beginAtlas(params);
         atlasRemainingRows = ATLAS_HEIGHT;
       };
-      if (!atlasWorker.render(params, presentAtlas, fallback)) fallback();
+      if (!atlasWorker.render(params, presentExactAtlas, fallback)) fallback();
     });
   }
 
@@ -678,9 +675,8 @@ async function boot(): Promise<void> {
     pullMathValue.hidden = !state.mathLens;
     tiltMathValue.hidden = !state.mathLens;
     if (state.mathLens) {
-      pullMathValue.textContent = `K = ${state.k.toFixed(4)}`;
-      const signedA2 = `${state.a2 >= 0 ? "+" : ""}${state.a2.toFixed(3)}`;
-      tiltMathValue.textContent = `a₂ = ${signedA2}`;
+      pullMathValue.textContent = `K = ${formatFixed(state.k, K_DIGITS)}`;
+      tiltMathValue.textContent = `a₂ = ${formatSigned(state.a2, A2_DIGITS)}`;
     }
 
     // Landmark dock visibility, active highlight & aria-pressed
@@ -1391,12 +1387,17 @@ async function boot(): Promise<void> {
     };
   }
 
+  function snapAtlasK(k: number): number {
+    const stepsPerUnit = 1 / K_STEP;
+    return clamp(Math.round(k * stepsPerUnit) / stepsPerUnit, ATLAS_K_MIN, ATLAS_K_MAX);
+  }
+
   // Interactive 2D Universe Atlas panel
   const atlasPanel = new UniverseAtlasPanel(
     atlasCanvas,
     (omega: number, k: number, dragging: boolean) => {
       state.probeOmega = clamp(omega, 0, 1);
-      state.k = clamp(Math.round(k * 200) / 200, ATLAS_K_MIN, ATLAS_K_MAX);
+      state.k = snapAtlasK(k);
       state.isLockedPin = true;
       ensureOmegaVisibleInView(state.probeOmega);
 
@@ -1626,11 +1627,7 @@ async function boot(): Promise<void> {
       ev.preventDefault();
       const step = ev.shiftKey ? 0.005 : 0.02;
       const dir = ev.key === "ArrowUp" ? 1 : -1;
-      state.k = clamp(
-        Math.round((state.k + dir * step) * 200) / 200,
-        ATLAS_K_MIN,
-        ATLAS_K_MAX,
-      );
+      state.k = snapAtlasK(state.k + dir * step);
       refreshProbeAndUI(true, true);
       scheduleSettledTapestryRender();
       scheduleUrlHashSync();
@@ -1725,15 +1722,7 @@ async function boot(): Promise<void> {
       cropMode: state.cropMode,
     };
 
-    const needsRefAlign =
-      Math.abs(state.k - REF_PRESET.k) > 0.002 ||
-      Math.abs(state.a2) > 0.002 ||
-      Math.abs(state.view.omMin - REF_OM_MIN) > 0.002 ||
-      Math.abs(state.view.omMax - REF_OM_MAX) > 0.002 ||
-      Math.abs(state.view.thMin) > 0.002 ||
-      Math.abs(state.view.thMax - 1) > 0.002;
-
-    if (needsRefAlign) {
+    if (!isReferenceTapestry(state.k, state.a2, state.view)) {
       state.k = REF_PRESET.k;
       state.a2 = 0;
       state.cropMode = "reference";
@@ -1796,12 +1785,7 @@ async function boot(): Promise<void> {
     if (!isEngineReady() || !sliderNeedsSettle || sliderPointers.size) return;
     sliderNeedsSettle = false;
     scheduleSettledTapestryRender();
-    if (tiltNeedsSettle) {
-      tiltNeedsSettle = false;
-      tiltPreviewDirty = false;
-      atlasScrubber.cancel();
-      sliderAtlasTarget = state.a2;
-    }
+    if (tiltNeedsSettle) startAtlasRender();
     flushUrlHash();
   }
 
@@ -1815,8 +1799,16 @@ async function boot(): Promise<void> {
   }
 
   for (const slider of [sliderPull, sliderTilt]) {
-    slider.addEventListener("pointerdown", (ev) => sliderPointers.add(ev.pointerId));
-    slider.addEventListener("change", settleSliders);
+    slider.addEventListener("pointerdown", (ev) => {
+      if (ev.button === 0) sliderPointers.set(ev.pointerId, slider);
+    });
+    slider.addEventListener("lostpointercapture", endSliderPointer);
+    slider.addEventListener("change", () => {
+      for (const [id, owner] of sliderPointers) {
+        if (owner === slider) sliderPointers.delete(id);
+      }
+      settleSliders();
+    });
   }
   window.addEventListener("pointerup", endSliderPointer, true);
   window.addEventListener("pointercancel", endSliderPointer, true);
@@ -1836,12 +1828,7 @@ async function boot(): Promise<void> {
     const nextA2 = sliderTilt.valueAsNumber;
     if (!Number.isFinite(nextA2) || nextA2 === state.a2) return;
     if (!tiltNeedsSettle) {
-      atlasWorker.cancel();
-      atlasAssetRequest?.abort.abort();
-      atlasAssetRequest = null;
-      requestedAtlasA2 = Number.NaN;
-      atlasRemainingRows = 0;
-      sliderAtlasTarget = null;
+      cancelAtlasRender();
     }
     state.a2 = clamp(nextA2, -0.45, 0.45);
     probeRefreshPending = true;
@@ -2106,23 +2093,13 @@ async function boot(): Promise<void> {
 
     if (tiltPreviewDirty) {
       tiltPreviewDirty = false;
-      const a2 = state.a2;
-      void atlasScrubber.preview(a2).then((frame) => {
-        if (frame && tiltNeedsSettle && a2 === state.a2 && isEngineReady()) presentAtlas(frame);
-      });
+      atlasScrubber.preview(state.a2);
     }
-    if (sliderAtlasTarget !== null && !renderer.isRefining()) {
-      const target = sliderAtlasTarget;
-      sliderAtlasTarget = null;
-      if (target === state.a2) startAtlasRender();
-    }
-
     if (atlasRemainingRows > 0) {
       atlasRemainingRows = wasm.stepAtlas(ATLAS_FALLBACK_ROWS_PER_FRAME);
       if (atlasRemainingRows % 8 === 0) {
         const { width, height, doneRows, rgba } = wasm.getAtlasBuffers();
-        atlasFrame = { width, height, doneRows, rgba: rgba.slice() };
-        atlasDirty = true;
+        presentExactAtlas({ width, height, doneRows, rgba: rgba.slice() });
       }
     }
 
@@ -2184,10 +2161,7 @@ async function boot(): Promise<void> {
       window.cancelAnimationFrame(rafId);
       rafId = null;
     }
-    if (renderRequestId !== null) {
-      window.cancelAnimationFrame(renderRequestId);
-      renderRequestId = null;
-    }
+    cancelScheduledRender();
     clearPreviewSettleTimer();
     if (hashDebounceTimer !== null) {
       window.clearTimeout(hashDebounceTimer);
@@ -2205,7 +2179,6 @@ async function boot(): Promise<void> {
     resizeObserver.disconnect();
     stageGesture.destroy();
     atlasPanel.destroy();
-    atlasAssetRequest?.abort.abort();
     atlasWorker.destroy();
     renderer.destroy();
     wasm.dispose();
