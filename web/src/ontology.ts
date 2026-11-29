@@ -782,9 +782,9 @@ export function describeMathLens(sample: ProbeSample): MathLensSheet {
     } else {
       kRegime = "subcritical, smooth (min f'(θ) > 0 with tilt)";
     }
-  } else if (isFolded || sample.k > 1.001) {
+  } else if (sample.k > 1) {
     kRegime = "supercritical, K > 1";
-  } else if (sample.k < 0.999) {
+  } else if (sample.k < 1) {
     kRegime = "subcritical, K < 1";
   } else {
     kRegime = "critical, K = 1";
@@ -844,7 +844,7 @@ export function describeMathLens(sample: ProbeSample): MathLensSheet {
   if (isFolded) {
     foldExplanation =
       "Since min f'(θ) < 0, the circle map reverses slope on an interval and is no longer invertible (not a diffeomorphism). Critical points where f'(θ) = 0 fold phase intervals onto themselves, letting Arnold tongues overlap and triggering period-doubling and chaos.";
-  } else if (minSlopeFinite && sample.minSlope <= 0.05) {
+  } else if (minSlopeFinite && (hasTilt ? sample.minSlope <= 0.05 : sample.k === 1)) {
     foldExplanation = hasTilt
       ? "Since min f'(θ) ≈ 0, the tilted return curve flattens to a horizontal tangent without reversing slope. Circular order is still preserved, right on the critical threshold before folding begins."
       : "Since min f'(θ) ≈ 0, the return curve flattens into a horizontal cubic inflection point (at K = 1, a2 = 0, both f'(0) = 0 and f''(0) = 0). Order is still preserved, right on the critical threshold before folding begins.";

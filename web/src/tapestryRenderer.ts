@@ -79,7 +79,7 @@ const REF_TH_MAX = 1.0;
 interface MotionPolicy {
   /** The gesture moves the view, so earlier frames can be reprojected onto it. */
   readonly movesView: boolean;
-  /** Orbit sample budgets, finest first. A frame over budget steps one rung coarser until the next settle. */
+  /** Orbit sample budgets, finest first. Use coarser sampling under load and restore detail when frames have headroom. */
   readonly samples: readonly { readonly nTrans: number; readonly nPlot: number }[];
 }
 const MOTION_SAMPLES = { nTrans: 420, nPlot: 480 };
@@ -284,6 +284,7 @@ export class TapestryRenderer {
   private activeJob: (RenderTarget & { motion: boolean; followsPinch?: boolean }) | null = null;
   private latestMotion: { target: RenderTarget; mode: TapestryMotion } | null = null;
   private motionRung = 0;
+  private fastMotionFrames = 0;
   private refiningOnMain = false;
   private refineProgress = 1;
   private referenceFrame: PresentedFrame | null = null;
@@ -579,6 +580,7 @@ export class TapestryRenderer {
     if (this.destroyed || wasm.isDisposed) return;
     this.latestMotion = null;
     this.motionRung = 0;
+    this.fastMotionFrames = 0;
     const target = this.renderTarget(k, a2, view);
     if (this.presentCached(target)) return;
     this.presentForTarget(wasm, target, followPinch);
@@ -596,14 +598,16 @@ export class TapestryRenderer {
     const target = this.renderTarget(k, a2, view);
     this.latestMotion = { target, mode };
     if (this.presentCached(target)) return;
-    this.presentForTarget(wasm, target, mode === "pinch");
     const presented = this.lastPresentedFrame;
     if (!MOTION_POLICY[mode].movesView && !this.activeJob &&
         presented && renderKey(presented) === target.key) return;
+    this.presentForTarget(wasm, target, mode === "pinch");
 
     if (!this.workers?.isAvailable) {
-      // Give the main-thread fallback room to draw the gesture. Release starts exact refinement.
-      if (this.activeJob?.key !== target.key) {
+      // Finish a full frame during a slider drag, then pick up the newest input.
+      if (mode === "slider") {
+        if (!this.refiningOnMain) this.startExact(wasm, target);
+      } else if (this.activeJob?.key !== target.key) {
         this.activeJob = null;
         this.refiningOnMain = false;
       }
@@ -731,7 +735,9 @@ export class TapestryRenderer {
     const motionParams = { ...params, ...samples[rung] };
     const startedAt = performance.now();
     const failed = (): void => {
-      if (this.activeJob === job) this.activeJob = null;
+      if (this.activeJob !== job) return;
+      this.activeJob = null;
+      if (this.latestMotion?.mode === "slider") this.startExact(wasm, this.latestMotion.target);
     };
     const accepted = this.workers?.render(motionParams, {
       onFrame: (rgba) => {
@@ -741,9 +747,18 @@ export class TapestryRenderer {
         if (!latest) return;
 
         const frame = { ...motionParams, rgba };
-        if (latest.mode === mode && rung + 1 < samples.length &&
-            performance.now() - startedAt > MOTION_FRAME_BUDGET_MS) {
-          this.motionRung = rung + 1;
+        if (latest.mode === mode && samples.length > 1) {
+          const elapsed = performance.now() - startedAt;
+          if (elapsed > MOTION_FRAME_BUDGET_MS) {
+            this.motionRung = Math.min(rung + 1, samples.length - 1);
+          }
+          // Require sustained headroom for the more expensive sample budget.
+          this.fastMotionFrames = rung > 0 && elapsed < 0.7 * MOTION_FRAME_BUDGET_MS
+            ? this.fastMotionFrames + 1 : 0;
+          if (this.fastMotionFrames >= 3) {
+            this.motionRung = rung - 1;
+            this.fastMotionFrames = 0;
+          }
         }
         if (!MOTION_POLICY[latest.mode].movesView) {
           this.showFrame(key, frame);
@@ -839,6 +854,10 @@ export class TapestryRenderer {
     this.refineProgress = 1 - remaining / job.params.width;
     if (remaining === 0) {
       this.completeFrame(job.key, { ...job.params, rgba: wasm.copyTapestryRgba() });
+      const latest = this.latestMotion;
+      if (latest?.mode === "slider" && latest.target.key !== job.key && !this.presentCached(latest.target)) {
+        this.startExact(wasm, latest.target);
+      }
     }
     return true;
   }

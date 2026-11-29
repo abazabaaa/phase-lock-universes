@@ -662,6 +662,13 @@ describe("Optional Calc 2/3 Math Lens (describeMathLens)", () => {
     expect(criticalSheet.foldExplanation).toContain("cubic inflection");
   });
 
+  it("distinguishes the untilted slider steps immediately above and below the critical pull", () => {
+    const label = (k: number) => describeMathLens(makeProbe({ k, a2: 0, minSlope: 1 - k, hasFold: k > 1 }));
+    expect(label(1 - K_STEP).kLabel).toContain("subcritical, K < 1");
+    expect(label(1 - K_STEP).foldExplanation).toContain("strictly increasing");
+    expect(label(1 + K_STEP).kLabel).toContain("supercritical, K > 1");
+  });
+
   it("reports unresolved metrics honestly without fabricating 0.000", () => {
     const unresolved = describeMathLens(
       makeProbe({
