@@ -309,21 +309,20 @@ fn lerp_u8(a: f64, b: f64, t: f64) -> f64 {
     a + (b - a) * t
 }
 
-const CRIMSON_BLUE_TURN: f64 = 0.14;
-
 /// HDR ember-crimson caustic palette matching `docs/reference_tapestry.jpg`:
 /// `[17,16,14] -> [43,17,12] -> [174,70,59] -> [232,102,82] -> [255,158,132]`.
+const CRIMSON_STOPS: [(f64, [f64; 3]); 5] = [
+    (0.00, [17.0, 16.0, 14.0]),
+    (0.14, [43.0, 17.0, 12.0]),
+    (0.54, [174.0, 70.0, 59.0]),
+    (0.84, [232.0, 102.0, 82.0]),
+    (1.00, [255.0, 158.0, 132.0]),
+];
+
 #[inline]
 fn sample_crimson_ramp(t: f64) -> [f64; 3] {
-    const STOPS: [(f64, [f64; 3]); 5] = [
-        (0.00, [17.0, 16.0, 14.0]),
-        (CRIMSON_BLUE_TURN, [43.0, 17.0, 12.0]),
-        (0.54, [174.0, 70.0, 59.0]),
-        (0.84, [232.0, 102.0, 82.0]),
-        (1.00, [255.0, 158.0, 132.0]),
-    ];
     let tc = t.clamp(0.0, 1.0);
-    for w in STOPS.windows(2) {
+    for w in CRIMSON_STOPS.windows(2) {
         let (t0, c0) = w[0];
         let (t1, c1) = w[1];
         if tc <= t1 {
@@ -335,11 +334,18 @@ fn sample_crimson_ramp(t: f64) -> [f64; 3] {
             ];
         }
     }
-    STOPS[4].1
+    CRIMSON_STOPS[CRIMSON_STOPS.len() - 1].1
 }
 
 const CRIMSON_BINS_PER_UNIT: usize = 1024;
 const CRIMSON_BIN_LIMIT: usize = 10;
+/// Bin entry for densities whose colour must come from the continuous ramp.
+/// Cached entries are opaque, so they are never zero.
+const UNCACHED_CRIMSON: u32 = 0;
+/// A bin is cached only if both ends lie this close to the same integer.
+/// It sits just under 0.5 so that floating-point error in `ln`/`powf` and in
+/// the density-to-bin index cannot push a pixel across a rounding boundary.
+const CRIMSON_ROUNDING_MARGIN: f64 = 0.499_999_999;
 
 #[inline]
 fn tapestry_crimson_position(relative_density: f64) -> f64 {
@@ -347,47 +353,48 @@ fn tapestry_crimson_position(relative_density: f64) -> f64 {
     position.clamp(0.0, 1.0).powf(1.18)
 }
 
+/// Packed RGBA for ramp positions `lo..=hi` if all of them round to one colour.
+fn crimson_bin_pixel(lo_position: f64, hi_position: f64) -> u32 {
+    // The ramp is linear between stops and the position rises with density, so
+    // in a bin with no stop strictly inside it, every channel is monotonic and
+    // the two ends bound every colour in between.
+    if CRIMSON_STOPS.iter().any(|&(t, _)| lo_position < t && t < hi_position) {
+        return UNCACHED_CRIMSON;
+    }
+    let lo = sample_crimson_ramp(lo_position);
+    let hi = sample_crimson_ramp(hi_position);
+    let rounded = lo.map(f64::round);
+    let same_pixel = (0..3).all(|channel| {
+        (lo[channel] - rounded[channel]).abs() < CRIMSON_ROUNDING_MARGIN
+            && (hi[channel] - rounded[channel]).abs() < CRIMSON_ROUNDING_MARGIN
+    });
+    if !same_pixel {
+        return UNCACHED_CRIMSON;
+    }
+    let [r, g, b] = rounded.map(|channel| channel as u8);
+    u32::from_le_bytes([r, g, b, 255])
+}
+
 fn tapestry_crimson_bins() -> &'static [u32] {
     static BINS: OnceLock<Box<[u32]>> = OnceLock::new();
     BINS.get_or_init(|| {
         let count = CRIMSON_BINS_PER_UNIT * CRIMSON_BIN_LIMIT;
-        let mut bins = Vec::with_capacity(count);
-        let mut lo = sample_crimson_ramp(0.0);
-        let mut lo_position = 0.0;
-        for i in 1..=count {
-            let hi_position = tapestry_crimson_position(i as f64 / CRIMSON_BINS_PER_UNIT as f64);
-            let hi = sample_crimson_ramp(hi_position);
-            let rounded = lo.map(f64::round);
-            // Each channel is monotonic within a bin unless blue changes
-            // direction. Cache only bins wholly inside an integer RGB
-            // rounding interval, with a margin for floating-point error.
-            let crosses_turn = lo_position <= CRIMSON_BLUE_TURN && CRIMSON_BLUE_TURN <= hi_position;
-            let same_pixel = (0..3).all(|channel| {
-                (lo[channel] - rounded[channel]).abs() < 0.499_999_999
-                    && (hi[channel] - rounded[channel]).abs() < 0.499_999_999
-            });
-            bins.push(if !crosses_turn && same_pixel {
-                let [r, g, b] = rounded.map(|channel| channel as u8);
-                u32::from_le_bytes([r, g, b, 255])
-            } else {
-                0
-            });
-            lo = hi;
-            lo_position = hi_position;
-        }
-        bins.into_boxed_slice()
+        let edge = |i: usize| tapestry_crimson_position(i as f64 / CRIMSON_BINS_PER_UNIT as f64);
+        // The extra last entry covers every density from the limit up, whose
+        // ramp positions run from `edge(count)` to the clamp at 1.0.
+        (0..=count)
+            .map(|i| crimson_bin_pixel(edge(i), if i < count { edge(i + 1) } else { 1.0 }))
+            .collect()
     })
 }
 
 #[inline]
 fn tapestry_crimson_pixel(relative_density: f64, bins: &[u32]) -> u32 {
-    if (0.0..CRIMSON_BIN_LIMIT as f64).contains(&relative_density) {
-        bins[(relative_density * CRIMSON_BINS_PER_UNIT as f64) as usize]
-    } else if relative_density >= CRIMSON_BIN_LIMIT as f64 {
-        // At relative density 10 the continuous ramp is already saturated.
-        u32::from_le_bytes([255, 158, 132, 255])
+    if relative_density >= 0.0 {
+        let bin = (relative_density * CRIMSON_BINS_PER_UNIT as f64) as usize;
+        bins[bin.min(bins.len() - 1)]
     } else {
-        0
+        UNCACHED_CRIMSON // Negative or NaN.
     }
 }
 
@@ -570,7 +577,6 @@ pub struct TapestryState {
     pub bistable: Vec<u8>,
     full_width: usize,
     start_col: usize,
-    crimson_bins: &'static [u32],
     ics: Vec<f64>,
     ic_hist: Vec<f64>,
     chaos_col: Vec<f64>,
@@ -598,7 +604,6 @@ impl TapestryState {
             bistable: Vec::new(),
             full_width: 0,
             start_col: 0,
-            crimson_bins: &[],
             ics: Vec::new(),
             ic_hist: Vec::new(),
             chaos_col: Vec::new(),
@@ -655,7 +660,6 @@ impl TapestryState {
         self.bistable.clear();
         self.bistable.resize(width, 0);
 
-        self.crimson_bins = tapestry_crimson_bins();
         self.ics = critical_points(clean.k, clean.a2);
         self.ic_hist.resize(height, 0.0);
         self.chaos_col.resize(height, 0.0);
@@ -780,6 +784,7 @@ impl TapestryState {
             1.0
         };
         let qp_log_denom = (1.0 + 8.0_f64).ln();
+        let crimson_bins = tapestry_crimson_bins();
 
         for y in 0..height {
             let chaos = self.chaos_col[y];
@@ -789,14 +794,14 @@ impl TapestryState {
                 // begin_tapestry_strip already filled this pixel with BG_RGB.
                 continue;
             }
+            let off = (y * width + x) * 4;
             let mut rgb = [BG_RGB[0] as f64, BG_RGB[1] as f64, BG_RGB[2] as f64];
 
             if chaos > 0.0 {
                 let rel = chaos / chaos_expected;
                 if qp == 0.0 && periodic == 0.0 {
-                    let pixel = tapestry_crimson_pixel(rel, self.crimson_bins);
-                    if pixel != 0 {
-                        let off = (y * width + x) * 4;
+                    let pixel = tapestry_crimson_pixel(rel, crimson_bins);
+                    if pixel != UNCACHED_CRIMSON {
                         self.rgba[off..off + 4].copy_from_slice(&pixel.to_le_bytes());
                         continue;
                     }
@@ -1572,20 +1577,24 @@ mod tests {
     #[test]
     fn cached_crimson_pixels_match_the_continuous_palette() {
         let bins = tapestry_crimson_bins();
-        assert!(bins.contains(&0)); // Bins crossing a rounding boundary use the continuous path.
-        assert!(bins.iter().any(|&pixel| pixel != 0));
+        assert!(bins.contains(&UNCACHED_CRIMSON)); // Bins crossing a rounding boundary.
+        assert!(bins.iter().any(|&pixel| pixel != UNCACHED_CRIMSON));
 
         let samples_per_unit = 16 * CRIMSON_BINS_PER_UNIT;
-        for i in 0..=samples_per_unit * (CRIMSON_BIN_LIMIT + 1) {
-            let relative_density = i as f64 / samples_per_unit as f64;
+        let far_densities = [1e3, 1e12, f64::INFINITY];
+        for relative_density in (0..=samples_per_unit * (CRIMSON_BIN_LIMIT + 1))
+            .map(|i| i as f64 / samples_per_unit as f64)
+            .chain(far_densities)
+        {
             let packed = tapestry_crimson_pixel(relative_density, bins);
-            if packed != 0 {
+            if packed != UNCACHED_CRIMSON {
                 let [r, g, b] = sample_crimson_ramp(tapestry_crimson_position(relative_density))
                     .map(|channel| channel.round() as u8);
                 assert_eq!(packed.to_le_bytes(), [r, g, b, 255]);
             }
         }
-        assert_eq!(tapestry_crimson_pixel(f64::NAN, bins), 0);
+        assert_ne!(tapestry_crimson_pixel(f64::INFINITY, bins), UNCACHED_CRIMSON);
+        assert_eq!(tapestry_crimson_pixel(f64::NAN, bins), UNCACHED_CRIMSON);
     }
 
     #[test]
