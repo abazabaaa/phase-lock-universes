@@ -11,6 +11,7 @@
 //! byte-for-byte identical RGBA8 and telemetry buffers.
 
 use std::f64::consts::TAU;
+use std::sync::OnceLock;
 
 /// Lyapunov threshold separating locked/periodic (`<=`) from chaotic (`>`).
 pub const CHAOS_LYAP_THRESHOLD: f64 = 0.002;
@@ -308,13 +309,15 @@ fn lerp_u8(a: f64, b: f64, t: f64) -> f64 {
     a + (b - a) * t
 }
 
+const CRIMSON_BLUE_TURN: f64 = 0.14;
+
 /// HDR ember-crimson caustic palette matching `docs/reference_tapestry.jpg`:
 /// `[17,16,14] -> [43,17,12] -> [174,70,59] -> [232,102,82] -> [255,158,132]`.
 #[inline]
 fn sample_crimson_ramp(t: f64) -> [f64; 3] {
     const STOPS: [(f64, [f64; 3]); 5] = [
         (0.00, [17.0, 16.0, 14.0]),
-        (0.14, [43.0, 17.0, 12.0]),
+        (CRIMSON_BLUE_TURN, [43.0, 17.0, 12.0]),
         (0.54, [174.0, 70.0, 59.0]),
         (0.84, [232.0, 102.0, 82.0]),
         (1.00, [255.0, 158.0, 132.0]),
@@ -333,6 +336,59 @@ fn sample_crimson_ramp(t: f64) -> [f64; 3] {
         }
     }
     STOPS[4].1
+}
+
+const CRIMSON_BINS_PER_UNIT: usize = 1024;
+const CRIMSON_BIN_LIMIT: usize = 10;
+
+#[inline]
+fn tapestry_crimson_position(relative_density: f64) -> f64 {
+    let position = (1.0 + relative_density * 1.35).ln() / 14.0_f64.ln();
+    position.clamp(0.0, 1.0).powf(1.18)
+}
+
+fn tapestry_crimson_bins() -> &'static [u32] {
+    static BINS: OnceLock<Box<[u32]>> = OnceLock::new();
+    BINS.get_or_init(|| {
+        let count = CRIMSON_BINS_PER_UNIT * CRIMSON_BIN_LIMIT;
+        let mut bins = Vec::with_capacity(count);
+        let mut lo = sample_crimson_ramp(0.0);
+        let mut lo_position = 0.0;
+        for i in 1..=count {
+            let hi_position = tapestry_crimson_position(i as f64 / CRIMSON_BINS_PER_UNIT as f64);
+            let hi = sample_crimson_ramp(hi_position);
+            let rounded = lo.map(f64::round);
+            // Each channel is monotonic within a bin unless blue changes
+            // direction. Cache only bins wholly inside an integer RGB
+            // rounding interval, with a margin for floating-point error.
+            let crosses_turn = lo_position <= CRIMSON_BLUE_TURN && CRIMSON_BLUE_TURN <= hi_position;
+            let same_pixel = (0..3).all(|channel| {
+                (lo[channel] - rounded[channel]).abs() < 0.499_999_999
+                    && (hi[channel] - rounded[channel]).abs() < 0.499_999_999
+            });
+            bins.push(if !crosses_turn && same_pixel {
+                let [r, g, b] = rounded.map(|channel| channel as u8);
+                u32::from_le_bytes([r, g, b, 255])
+            } else {
+                0
+            });
+            lo = hi;
+            lo_position = hi_position;
+        }
+        bins.into_boxed_slice()
+    })
+}
+
+#[inline]
+fn tapestry_crimson_pixel(relative_density: f64, bins: &[u32]) -> u32 {
+    if (0.0..CRIMSON_BIN_LIMIT as f64).contains(&relative_density) {
+        bins[(relative_density * CRIMSON_BINS_PER_UNIT as f64) as usize]
+    } else if relative_density >= CRIMSON_BIN_LIMIT as f64 {
+        // At relative density 10 the continuous ramp is already saturated.
+        u32::from_le_bytes([255, 158, 132, 255])
+    } else {
+        0
+    }
 }
 
 /// Configuration for a 1D-sweep Tapestry Slice (`Ω × θ`).
@@ -514,6 +570,7 @@ pub struct TapestryState {
     pub bistable: Vec<u8>,
     full_width: usize,
     start_col: usize,
+    crimson_bins: &'static [u32],
     ics: Vec<f64>,
     ic_hist: Vec<f64>,
     chaos_col: Vec<f64>,
@@ -541,6 +598,7 @@ impl TapestryState {
             bistable: Vec::new(),
             full_width: 0,
             start_col: 0,
+            crimson_bins: &[],
             ics: Vec::new(),
             ic_hist: Vec::new(),
             chaos_col: Vec::new(),
@@ -597,6 +655,7 @@ impl TapestryState {
         self.bistable.clear();
         self.bistable.resize(width, 0);
 
+        self.crimson_bins = tapestry_crimson_bins();
         self.ics = critical_points(clean.k, clean.a2);
         self.ic_hist.resize(height, 0.0);
         self.chaos_col.resize(height, 0.0);
@@ -715,8 +774,6 @@ impl TapestryState {
         } else {
             1.0
         };
-        let chaos_log_denom = (1.0 + 13.0_f64).ln();
-
         let qp_expected = if qp_ic_count > 0 {
             ((n_plot * qp_ic_count) as f64 * th_span.abs().max(0.08) / (height as f64)).max(0.5)
         } else {
@@ -736,9 +793,15 @@ impl TapestryState {
 
             if chaos > 0.0 {
                 let rel = chaos / chaos_expected;
-                let t_raw = (1.0 + rel * 1.35).ln() / chaos_log_denom;
-                let t = t_raw.clamp(0.0, 1.0).powf(1.18);
-                rgb = sample_crimson_ramp(t);
+                if qp == 0.0 && periodic == 0.0 {
+                    let pixel = tapestry_crimson_pixel(rel, self.crimson_bins);
+                    if pixel != 0 {
+                        let off = (y * width + x) * 4;
+                        self.rgba[off..off + 4].copy_from_slice(&pixel.to_le_bytes());
+                        continue;
+                    }
+                }
+                rgb = sample_crimson_ramp(tapestry_crimson_position(rel));
             }
 
             // Combine crisp locked periodic coverage + soft quasiperiodic/Cantor ivory mist.
@@ -1504,6 +1567,25 @@ mod tests {
             "expected chaotic divergence > 0.05, got max_sep={}",
             chaotic.max_separation
         );
+    }
+
+    #[test]
+    fn cached_crimson_pixels_match_the_continuous_palette() {
+        let bins = tapestry_crimson_bins();
+        assert!(bins.contains(&0)); // Bins crossing a rounding boundary use the continuous path.
+        assert!(bins.iter().any(|&pixel| pixel != 0));
+
+        let samples_per_unit = 16 * CRIMSON_BINS_PER_UNIT;
+        for i in 0..=samples_per_unit * (CRIMSON_BIN_LIMIT + 1) {
+            let relative_density = i as f64 / samples_per_unit as f64;
+            let packed = tapestry_crimson_pixel(relative_density, bins);
+            if packed != 0 {
+                let [r, g, b] = sample_crimson_ramp(tapestry_crimson_position(relative_density))
+                    .map(|channel| channel.round() as u8);
+                assert_eq!(packed.to_le_bytes(), [r, g, b, 255]);
+            }
+        }
+        assert_eq!(tapestry_crimson_pixel(f64::NAN, bins), 0);
     }
 
     #[test]
