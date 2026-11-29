@@ -83,6 +83,7 @@ const MIN_REPROJECTED_DETAIL = 0.55;
 const MIN_MOTION_DETAIL = 0.65;
 const FALLBACK_COLS_PER_TICK = 48;
 const FRAME_CACHE_SIZE = 3;
+const PINCH_FRAME_CACHE_SIZE = 2;
 
 const MAX_DEVICE_RECOVERY_ATTEMPTS = 2;
 
@@ -266,8 +267,9 @@ export class TapestryRenderer {
   private displayedViewKey = "";
   private readonly viewTransform = new Float32Array([0, 0, 1, 1]);
   private readonly frameCache = new Map<string, PresentedFrame>();
+  private readonly recentPinchFrames: PresentedFrame[] = [];
   private workers: TapestryWorkerPool | null = null;
-  private activeJob: (RenderTarget & { motion: boolean }) | null = null;
+  private activeJob: (RenderTarget & { motion: boolean; followsPinch?: boolean }) | null = null;
   private latestMotion: { target: RenderTarget; mode: TapestryMotion } | null = null;
   private refiningOnMain = false;
   private refineProgress = 1;
@@ -592,7 +594,10 @@ export class TapestryRenderer {
       }
       return;
     }
-    if (!this.activeJob?.motion) this.continueMotion(wasm, target, mode);
+    if (this.activeJob?.motion) return;
+    if (mode === "pinch" && this.activeJob?.followsPinch &&
+        this.projectedDetail(this.lastPresentedFrame, target.params) >= MIN_MOTION_DETAIL) return;
+    this.continueMotion(wasm, target, mode);
   }
 
   private renderTarget(k: number, a2: number, view: TapestryView): RenderTarget {
@@ -637,17 +642,19 @@ export class TapestryRenderer {
 
   private findProjectionSource(target: TapestryParams, followPinch: boolean): PresentedFrame | null {
     const previous = this.lastPresentedFrame;
+    if (this.projectedDetail(previous, target) >= MIN_MOTION_DETAIL) return previous;
+
     // Pinch geometry follows the current input while the workers render more detail.
-    const minCoverage = followPinch ? 0 : MIN_REPROJECTED_COVERAGE;
     const minDetail = followPinch ? 0 : MIN_REPROJECTED_DETAIL;
-    const previousDetail = this.projectedDetail(previous, target, minCoverage);
-    if (previousDetail >= MIN_MOTION_DETAIL) return previous;
+    const previousDetail = this.projectionScore(previous, target, followPinch);
 
     // A wider cached view can cover a zoom-out or a newly exposed part of a pan.
     let best = previousDetail >= minDetail ? previous : null;
     let bestDetail = Math.max(minDetail, previousDetail);
-    for (const frame of [this.referenceFrame, ...this.frameCache.values()]) {
-      const detail = this.projectedDetail(frame, target, minCoverage);
+    const candidates = [this.referenceFrame, ...this.frameCache.values()];
+    if (followPinch) candidates.push(...this.recentPinchFrames);
+    for (const frame of candidates) {
+      const detail = this.projectionScore(frame, target, followPinch);
       if (detail > bestDetail) {
         best = frame;
         bestDetail = detail;
@@ -656,10 +663,10 @@ export class TapestryRenderer {
     return best;
   }
 
-  private startExact(wasm: CircleWasmBridge, target: RenderTarget): void {
+  private startExact(wasm: CircleWasmBridge, target: RenderTarget, followsPinch = false): void {
     const { key, params } = target;
     if (this.activeJob?.key === key && !this.activeJob.motion) return;
-    const job = { ...target, motion: false };
+    const job = { ...target, motion: false, followsPinch };
     this.activeJob = job;
     this.refiningOnMain = false;
     this.refineProgress = 0;
@@ -672,7 +679,16 @@ export class TapestryRenderer {
     };
     const accepted = this.workers?.render(params, {
       onFrame: (rgba) => {
-        if (this.activeJob === job) this.completeFrame(key, { ...params, rgba });
+        if (this.activeJob !== job || wasm.isDisposed) return;
+        const frame = { ...params, rgba };
+        const latest = this.latestMotion;
+        if (followsPinch && latest?.mode === "pinch" && latest.target.key !== key) {
+          this.activeJob = null;
+          this.presentMotionFrame(latest.target, frame, true);
+          this.continueMotion(wasm, latest.target, "pinch");
+        } else {
+          this.completeFrame(key, frame);
+        }
       },
       onProgress: (progress) => {
         if (this.activeJob === job) this.refineProgress = progress;
@@ -684,8 +700,8 @@ export class TapestryRenderer {
 
   private continueMotion(wasm: CircleWasmBridge, target: RenderTarget, mode: TapestryMotion): void {
     const { key, params } = target;
-    if (mode === "navigation" && this.projectedDetail(this.lastPresentedFrame, params) >= MIN_MOTION_DETAIL) {
-      this.startExact(wasm, target);
+    if (mode !== "parameters" && this.projectedDetail(this.lastPresentedFrame, params) >= MIN_MOTION_DETAIL) {
+      this.startExact(wasm, target, mode === "pinch");
       return;
     }
 
@@ -710,14 +726,7 @@ export class TapestryRenderer {
         if (latest.mode === "parameters") {
           this.showFrame(key, frame);
         } else {
-          const view = latest.target.params;
-          const pinch = latest.mode === "pinch";
-          const minCoverage = pinch ? 0 : MIN_REPROJECTED_COVERAGE;
-          const detail = this.projectedDetail(frame, view, minCoverage);
-          if (detail > 0 && detail >= (pinch ? 0 : MIN_REPROJECTED_DETAIL) &&
-              detail >= this.projectedDetail(this.lastPresentedFrame, view, minCoverage)) {
-            this.showFrame(latest.target.key, frame, view);
-          }
+          this.presentMotionFrame(latest.target, frame, latest.mode === "pinch");
         }
 
         if (latest.target.key !== key) {
@@ -729,6 +738,25 @@ export class TapestryRenderer {
       onError: failed,
     });
     if (!accepted) failed();
+  }
+
+  private presentMotionFrame({ key, params }: RenderTarget, frame: PresentedFrame, followPinch: boolean): void {
+    if (followPinch && frame.k === params.k && frame.a2 === params.a2) {
+      this.recentPinchFrames.push(frame);
+      if (this.recentPinchFrames.length > PINCH_FRAME_CACHE_SIZE) this.recentPinchFrames.shift();
+    }
+    const detail = this.projectionScore(frame, params, followPinch);
+    if (detail > 0 && detail >= (followPinch ? 0 : MIN_REPROJECTED_DETAIL) &&
+        detail >= this.projectionScore(this.lastPresentedFrame, params, followPinch)) {
+      this.showFrame(key, frame, params);
+    }
+  }
+
+  private projectionScore(frame: PresentedFrame | null, target: TapestryParams, followPinch: boolean): number {
+    const coveredDetail = this.projectedDetail(frame, target);
+    if (!followPinch) return coveredDetail;
+    // Favor a covering raster when zooming out, before comparing their sample densities.
+    return coveredDetail > 0 ? 1 + coveredDetail : this.projectedDetail(frame, target, 0);
   }
 
   private projectedDetail(
@@ -1824,6 +1852,7 @@ export class TapestryRenderer {
     this.uploadedCanvasFrame = null;
     this.landmarkLayoutCache = null;
     this.frameCache.clear();
+    this.recentPinchFrames.length = 0;
     this.referenceFrame = null;
     this.activeJob = null;
     this.latestMotion = null;
