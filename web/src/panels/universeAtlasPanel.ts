@@ -1,4 +1,4 @@
-import type { AtlasBuffers } from "../wasmBridge";
+import type { AtlasFrame } from "../atlasWorkerClient";
 import { SurfaceGestureController } from "../gestureController";
 
 const BG_COLOR = "#11100e";
@@ -46,9 +46,7 @@ export class UniverseAtlasPanel {
 
   private offCanvas: HTMLCanvasElement | null = null;
   private offCtx: CanvasRenderingContext2D | null = null;
-  private offImageData: ImageData | null = null;
-  private offW = 0;
-  private offH = 0;
+  private lastAtlasPixels: AtlasFrame["rgba"] | null = null;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -145,7 +143,7 @@ export class UniverseAtlasPanel {
   }
 
   render(
-    atlas: AtlasBuffers,
+    atlas: AtlasFrame | null,
     currentOmega: number,
     currentK: number,
     kMin: number,
@@ -198,6 +196,7 @@ export class UniverseAtlasPanel {
     ctx.fillRect(plot.x, plot.y, plot.w, plot.h);
 
     if (
+      atlas &&
       atlas.width > 0 &&
       atlas.height > 0 &&
       atlas.rgba.length >= atlas.width * atlas.height * 4
@@ -211,7 +210,7 @@ export class UniverseAtlasPanel {
     }
 
     // Subtle progressive scan glow while chunked atlas is still rendering
-    if (atlas.height > 0 && atlas.doneRows < atlas.height) {
+    if (atlas && atlas.height > 0 && atlas.doneRows < atlas.height) {
       const scanY = plot.y + (atlas.doneRows / atlas.height) * plot.h;
       ctx.strokeStyle = "rgba(232, 184, 91, 0.35)";
       ctx.lineWidth = 1;
@@ -447,11 +446,9 @@ export class UniverseAtlasPanel {
     this.dragRect = null;
     this.dragPlotRect = null;
     this.dragLockedOmega = null;
-    this.offImageData = null;
+    this.lastAtlasPixels = null;
     this.offCtx = null;
     this.offCanvas = null;
-    this.offW = 0;
-    this.offH = 0;
   }
 
   private getHandleGeometry(
@@ -528,9 +525,9 @@ export class UniverseAtlasPanel {
     return { omega: u, k };
   }
 
-  private uploadAtlas(atlas: AtlasBuffers): void {
-    const w = atlas.width;
-    const h = atlas.height;
+  private uploadAtlas(atlas: AtlasFrame): void {
+    const { width, height, rgba } = atlas;
+    if (rgba === this.lastAtlasPixels) return;
 
     if (!this.offCanvas && typeof document !== "undefined") {
       this.offCanvas = document.createElement("canvas");
@@ -538,21 +535,14 @@ export class UniverseAtlasPanel {
     }
     if (!this.offCanvas || !this.offCtx) return;
 
-    if (this.offW !== w || this.offH !== h || !this.offImageData) {
-      this.offCanvas.width = w;
-      this.offCanvas.height = h;
-      this.offImageData = this.offCtx.createImageData(w, h);
-      this.offW = w;
-      this.offH = h;
+    if (this.offCanvas.width !== width || this.offCanvas.height !== height) {
+      this.offCanvas.width = width;
+      this.offCanvas.height = height;
     }
 
-    const byteLen = w * h * 4;
-    if (atlas.rgba.length === byteLen) {
-      this.offImageData.data.set(atlas.rgba);
-    } else {
-      this.offImageData.data.set(atlas.rgba.subarray(0, byteLen));
-    }
-    this.offCtx.putImageData(this.offImageData, 0, 0);
+    const image = new ImageData(rgba.subarray(0, width * height * 4), width, height);
+    this.offCtx.putImageData(image, 0, 0);
+    this.lastAtlasPixels = rgba;
   }
 
   private roundRect(

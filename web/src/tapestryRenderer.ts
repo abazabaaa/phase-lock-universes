@@ -1,4 +1,6 @@
-import type { CircleWasmBridge } from "./wasmBridge";
+import { isReferenceTapestry, loadReferenceTapestry, REFERENCE_TAPESTRY } from "./referenceTapestry";
+import type { TapestryWorkerPool } from "./tapestryWorkerPool";
+import type { CircleWasmBridge, TapestryParams } from "./wasmBridge";
 
 export interface TapestryView {
   omMin: number;
@@ -21,9 +23,7 @@ export interface TapestryOverlayOptions {
   isLockedPin: boolean;
 }
 
-interface PresentedFrame {
-  width: number;
-  height: number;
+interface PresentedFrame extends TapestryParams {
   rgba: Uint8ClampedArray<ArrayBuffer>;
 }
 
@@ -53,22 +53,12 @@ const REF_OM_MAX = 0.94264;
 const REF_TH_MIN = 0.0;
 const REF_TH_MAX = 1.0;
 
-// Progressive render quality budgets
-const PREVIEW_MAX_W = 560;
-const PREVIEW_MAX_H = 280;
-const PREVIEW_N_TRANS = 350;
-const PREVIEW_N_PLOT = 300;
-
-const BOOTSTRAP_MAX_W = 440;
-const BOOTSTRAP_MAX_H = 220;
-const BOOTSTRAP_N_TRANS = 350;
-const BOOTSTRAP_N_PLOT = 280;
-
-const HD_MAX_W = 1600;
-const HD_MAX_H = 900;
-const HD_N_TRANS = 1500;
-const HD_N_PLOT = 2200;
-const HD_COLS_PER_TICK = 96;
+const PREVIEW_MAX_W = 320;
+const PREVIEW_MAX_H = 180;
+const PREVIEW_N_TRANS = 300;
+const PREVIEW_N_PLOT = 240;
+const FALLBACK_COLS_PER_TICK = 48;
+const FRAME_CACHE_SIZE = 3;
 
 const MAX_DEVICE_RECOVERY_ATTEMPTS = 2;
 
@@ -122,10 +112,15 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 
 @group(0) @binding(0) var texSampler: sampler;
 @group(0) @binding(1) var tapestryTex: texture_2d<f32>;
+@group(0) @binding(2) var<uniform> tapestryView: vec4<f32>;
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let c = textureSample(tapestryTex, texSampler, in.uv).rgb;
+  let uv = tapestryView.xy + in.uv * tapestryView.zw;
+  let c = textureSample(tapestryTex, texSampler, uv).rgb;
+  if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+    return vec4<f32>(17.0 / 255.0, 16.0 / 255.0, 14.0 / 255.0, 1.0);
+  }
   // Subtle linear-tone HDR sheen on dense ember caustics & bright ivory filaments,
   // preserving the exact obsidian background RGB(17, 16, 14) untouched.
   let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -151,15 +146,8 @@ function getDevicePixelRatio(): number {
   return 1;
 }
 
-function renderKey(k: number, a2: number, view: TapestryView): string {
-  return [
-    k.toFixed(6),
-    a2.toFixed(6),
-    view.omMin.toFixed(8),
-    view.omMax.toFixed(8),
-    view.thMin.toFixed(8),
-    view.thMax.toFixed(8),
-  ].join("|");
+function renderKey(p: TapestryParams): string {
+  return [p.k, p.a2, p.omMin, p.omMax, p.thMin, p.thMax, p.width, p.height].join("|");
 }
 
 function computeNiceTicks(minVal: number, maxVal: number, targetCount: number): number[] {
@@ -229,6 +217,8 @@ export class TapestryRenderer {
   private gpuFormat: GPUTextureFormat | null = null;
   private gpuPipeline: GPURenderPipeline | null = null;
   private gpuSampler: GPUSampler | null = null;
+  private gpuViewBuffer: GPUBuffer | null = null;
+  private uploadedGpuFrame: PresentedFrame | null = null;
   private gpuTexture: GPUTexture | null = null;
   private gpuBindGroup: GPUBindGroup | null = null;
   private gpuTexW = 0;
@@ -240,7 +230,7 @@ export class TapestryRenderer {
   private canvas2dCtx: CanvasRenderingContext2D | null = null;
   private offscreenCanvas: HTMLCanvasElement | null = null;
   private offscreenCtx: CanvasRenderingContext2D | null = null;
-  private offscreenImageData: ImageData | null = null;
+  private uploadedCanvasFrame: PresentedFrame | null = null;
   private fallbackToOverlayCanvas = false;
 
   // Overlay 2D context
@@ -248,11 +238,14 @@ export class TapestryRenderer {
 
   // Frame retention + progressive refinement state
   private lastPresentedFrame: PresentedFrame | null = null;
-  private lastPresentedKey = "";
-  private activeJobKey = "";
-  private refining = false;
-  private refineTotalCols = 0;
+  private readonly viewTransform = new Float32Array([0, 0, 1, 1]);
+  private readonly frameCache = new Map<string, PresentedFrame>();
+  private workers: TapestryWorkerPool | null = null;
+  private activeJob: { key: string; params: TapestryParams } | null = null;
+  private refiningOnMain = false;
   private refineProgress = 1;
+  private referenceFrame: PresentedFrame | null = null;
+  private referenceAbort: AbortController | null = null;
 
   // Reference image compare curtain
   private compareImage: HTMLImageElement | null = null;
@@ -261,6 +254,7 @@ export class TapestryRenderer {
   constructor(
     gpuCanvas: HTMLCanvasElement,
     overlayCanvas: HTMLCanvasElement,
+    private readonly assetBase = "/",
     onBackendChange?: (b: "webgpu" | "canvas2d") => void,
   ) {
     this.gpuCanvas = gpuCanvas;
@@ -278,8 +272,28 @@ export class TapestryRenderer {
     }
   }
 
+  setWorkers(workers: TapestryWorkerPool): void {
+    this.workers = workers;
+  }
+
+  preloadReference(): void {
+    if (this.referenceAbort || this.destroyed) return;
+    this.referenceAbort = new AbortController();
+    void loadReferenceTapestry(this.assetBase, this.referenceAbort.signal).then((rgba) => {
+      if (!rgba || this.destroyed) return;
+      const frame = { ...REFERENCE_TAPESTRY, rgba };
+      this.referenceFrame = frame;
+      const job = this.activeJob;
+      if (job?.key === renderKey(REFERENCE_TAPESTRY)) {
+        this.workers?.cancel();
+        this.completeFrame(job.key, frame);
+      }
+    });
+  }
+
   async init(): Promise<"webgpu" | "canvas2d"> {
     const ok = await this.initWebGpu();
+    if (this.destroyed) return this.backend;
     if (ok) {
       this.setBackend("webgpu");
       this.presentStoredFrame();
@@ -319,6 +333,10 @@ export class TapestryRenderer {
       }
 
       const device = await adapter.requestDevice();
+      if (this.destroyed) {
+        device.destroy();
+        return false;
+      }
       const format = navigator.gpu.getPreferredCanvasFormat();
 
       const shaderModule = device.createShaderModule({
@@ -370,6 +388,11 @@ export class TapestryRenderer {
       this.gpuFormat = format;
       this.gpuPipeline = pipeline;
       this.gpuSampler = sampler;
+      this.gpuViewBuffer = device.createBuffer({
+        label: "tapestry-view-transform",
+        size: this.viewTransform.byteLength,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
       this.gpuTexture = null;
       this.gpuBindGroup = null;
       this.gpuTexW = 0;
@@ -412,6 +435,7 @@ export class TapestryRenderer {
   private releaseWebGpuHandles(): void {
     try {
       this.gpuTexture?.destroy();
+      this.gpuViewBuffer?.destroy();
     } catch {
       // Ignore already-lost texture errors.
     }
@@ -419,7 +443,9 @@ export class TapestryRenderer {
     this.gpuBindGroup = null;
     this.gpuPipeline = null;
     this.gpuSampler = null;
+    this.gpuViewBuffer = null;
     this.gpuDevice = null;
+    this.uploadedGpuFrame = null;
     this.gpuTexW = 0;
     this.gpuTexH = 0;
   }
@@ -446,14 +472,10 @@ export class TapestryRenderer {
     if (!this.offscreenCanvas || !this.offscreenCtx) {
       return false;
     }
-    if (
-      this.offscreenCanvas.width !== width ||
-      this.offscreenCanvas.height !== height ||
-      !this.offscreenImageData
-    ) {
+    if (this.offscreenCanvas.width !== width || this.offscreenCanvas.height !== height) {
       this.offscreenCanvas.width = width;
       this.offscreenCanvas.height = height;
-      this.offscreenImageData = this.offscreenCtx.createImageData(width, height);
+      this.uploadedCanvasFrame = null;
     }
     return true;
   }
@@ -500,117 +522,114 @@ export class TapestryRenderer {
     }
   }
 
-  scheduleRender(
-    wasm: CircleWasmBridge,
-    k: number,
-    a2: number,
-    view: TapestryView,
-    interactive: boolean,
-  ): void {
-    if (this.destroyed || wasm.isDisposed) {
-      this.refining = false;
-      return;
-    }
-    const jobKey = renderKey(k, a2, view);
-    this.activeJobKey = jobKey;
+  scheduleRender(wasm: CircleWasmBridge, k: number, a2: number, view: TapestryView): void {
+    if (this.destroyed || wasm.isDisposed) return;
 
-    if (interactive) {
-      // Cancel any running HD pass and immediately compute a fast crisp preview.
-      this.refining = false;
-      this.refineTotalCols = 0;
-      this.refineProgress = 1;
-
-      const pw = Math.max(64, Math.min(Math.round(this.cssW), PREVIEW_MAX_W));
-      const ph = Math.max(64, Math.min(Math.round(this.cssH), PREVIEW_MAX_H));
-      const bufs = wasm.computeTapestry({
-        k,
-        a2,
-        omMin: view.omMin,
-        omMax: view.omMax,
-        thMin: view.thMin,
-        thMax: view.thMax,
-        width: pw,
-        height: ph,
-        nTrans: PREVIEW_N_TRANS,
-        nPlot: PREVIEW_N_PLOT,
-      });
-      this.storeAndPresent(bufs.width, bufs.height, bufs.rgba, jobKey);
-      return;
-    }
-
-    // Idle / settled path:
-    // If no frame is currently displayed OR parameters changed since the last presented
-    // frame (e.g., boot, preset click, or view reset), paint an instant preview first
-    // so the user never waits on an empty or stale canvas while Ultra-HD refines.
-    if (!this.lastPresentedFrame || this.lastPresentedKey !== jobKey) {
-      const bw = Math.max(64, Math.min(Math.round(this.cssW), BOOTSTRAP_MAX_W));
-      const bh = Math.max(64, Math.min(Math.round(this.cssH), BOOTSTRAP_MAX_H));
-      const preview = wasm.computeTapestry({
-        k,
-        a2,
-        omMin: view.omMin,
-        omMax: view.omMax,
-        thMin: view.thMin,
-        thMax: view.thMax,
-        width: bw,
-        height: bh,
-        nTrans: BOOTSTRAP_N_TRANS,
-        nPlot: BOOTSTRAP_N_PLOT,
-      });
-      this.storeAndPresent(preview.width, preview.height, preview.rgba, jobKey);
-    }
-
-    // Launch non-blocking chunked Ultra-HD refinement pass.
-    const hdW = Math.max(128, Math.min(Math.round(this.cssW * this.dpr), HD_MAX_W));
-    const hdH = Math.max(128, Math.min(Math.round(this.cssH * this.dpr), HD_MAX_H));
-    wasm.beginTapestry({
+    const isReference = isReferenceTapestry(k, a2, view);
+    const params = isReference ? REFERENCE_TAPESTRY : {
+      ...REFERENCE_TAPESTRY,
+      ...view,
       k,
       a2,
-      omMin: view.omMin,
-      omMax: view.omMax,
-      thMin: view.thMin,
-      thMax: view.thMax,
-      width: hdW,
-      height: hdH,
-      nTrans: HD_N_TRANS,
-      nPlot: HD_N_PLOT,
-    });
-    this.refining = true;
-    this.refineTotalCols = hdW;
-    this.refineProgress = 0;
-  }
+      width: clamp(Math.round(this.cssW * this.dpr), 128, REFERENCE_TAPESTRY.width),
+      height: clamp(Math.round(this.cssH * this.dpr), 128, REFERENCE_TAPESTRY.height),
+    };
+    const key = renderKey(params);
+    if (this.activeJob?.key === key) return;
 
-  /**
-   * Advances chunked Ultra-HD tapestry computation by up to 96 columns per frame.
-   * Returns `true` while actively stepping (including on the completion swap frame)
-   * and `false` when idle.
-   */
-  tickRefinement(wasm: CircleWasmBridge): boolean {
-    if (!this.refining || this.destroyed || wasm.isDisposed) {
-      this.refining = false;
-      return false;
+    const cached = (isReference ? this.referenceFrame : null) ?? this.frameCache.get(key);
+    if (cached) {
+      if (this.lastPresentedFrame === cached && !this.activeJob) return;
+      this.workers?.cancel();
+      this.completeFrame(key, cached);
+      return;
     }
 
-    const remaining = wasm.stepTapestry(HD_COLS_PER_TICK);
-    const total = Math.max(1, this.refineTotalCols);
-    const done = clamp(total - remaining, 0, total);
-    this.refineProgress = done / total;
+    const job = { key, params };
+    this.activeJob = job;
+    this.refiningOnMain = false;
+    this.refineProgress = 0;
+    if (isReference) this.preloadReference();
 
+    const previous = this.lastPresentedFrame;
+    const canReproject = previous?.k === k && previous.a2 === a2;
+    if (canReproject) {
+      this.setViewTransform(previous, view);
+      this.presentStoredFrame();
+    } else if (!isReference) {
+      this.presentPreview(wasm, params);
+    }
+
+    const startFallback = (): void => {
+      if (this.activeJob !== job || this.destroyed || wasm.isDisposed) return;
+      if (isReference && !canReproject) this.presentPreview(wasm, params);
+      wasm.beginTapestry(params);
+      this.refiningOnMain = true;
+      this.refineProgress = 0;
+    };
+    const accepted = this.workers?.render(params, {
+      onFrame: (rgba) => {
+        if (this.activeJob === job) this.completeFrame(key, { ...params, rgba });
+      },
+      onProgress: (progress) => {
+        if (this.activeJob === job) this.refineProgress = progress;
+      },
+      onError: startFallback,
+    });
+    if (!accepted) startFallback();
+  }
+
+  private presentPreview(wasm: CircleWasmBridge, params: TapestryParams): void {
+    const preview = {
+      ...params,
+      width: clamp(Math.round(this.cssW), 64, PREVIEW_MAX_W),
+      height: clamp(Math.round(this.cssH), 64, PREVIEW_MAX_H),
+      nTrans: PREVIEW_N_TRANS,
+      nPlot: PREVIEW_N_PLOT,
+    };
+    wasm.computeTapestry(preview);
+    this.showFrame({ ...preview, rgba: wasm.copyTapestryRgba() });
+  }
+
+  private completeFrame(key: string, frame: PresentedFrame): void {
+    this.activeJob = null;
+    this.refiningOnMain = false;
+    this.refineProgress = 1;
+    if (frame !== this.referenceFrame) {
+      this.frameCache.delete(key);
+      this.frameCache.set(key, frame);
+      if (this.frameCache.size > FRAME_CACHE_SIZE) {
+        const oldest = this.frameCache.keys().next();
+        if (!oldest.done) this.frameCache.delete(oldest.value);
+      }
+    }
+    this.showFrame(frame);
+  }
+
+  /** Keep rendering on browsers where dedicated workers are unavailable. */
+  tickRefinement(wasm: CircleWasmBridge): boolean {
+    if (wasm.isDisposed && this.activeJob) {
+      this.workers?.cancel();
+      this.activeJob = null;
+      this.refiningOnMain = false;
+    }
+    const job = this.activeJob;
+    if (!job || !this.refiningOnMain || this.destroyed) return false;
+
+    const remaining = wasm.stepTapestry(FALLBACK_COLS_PER_TICK);
+    this.refineProgress = 1 - remaining / job.params.width;
     if (remaining === 0) {
-      const bufs = wasm.getTapestryBuffers();
-      this.storeAndPresent(bufs.width, bufs.height, bufs.rgba, this.activeJobKey);
-      this.refining = false;
-      this.refineProgress = 1;
+      this.completeFrame(job.key, { ...job.params, rgba: wasm.copyTapestryRgba() });
     }
     return true;
   }
 
   isRefining(): boolean {
-    return this.refining;
+    return this.activeJob !== null;
   }
 
   getRefinementProgress(): number {
-    return this.refining ? clamp(this.refineProgress, 0, 1) : 1;
+    return this.isRefining() ? clamp(this.refineProgress, 0, 1) : 1;
   }
 
   setCompareImage(img: HTMLImageElement | null): void {
@@ -720,34 +739,20 @@ export class TapestryRenderer {
     return ((view.thMax - theta) / span) * this.cssH;
   }
 
-  private storeAndPresent(
-    width: number,
-    height: number,
-    rgba: Uint8ClampedArray<ArrayBuffer>,
-    key: string,
-  ): void {
-    const byteLen = width * height * 4;
-    if (width <= 0 || height <= 0 || rgba.length < byteLen) {
-      return;
-    }
+  private setViewTransform(frame: TapestryView, view: TapestryView): void {
+    const omegaSpan = frame.omMax - frame.omMin;
+    const thetaSpan = frame.thMax - frame.thMin;
+    this.viewTransform.set([
+      (view.omMin - frame.omMin) / omegaSpan,
+      (frame.thMax - view.thMax) / thetaSpan,
+      (view.omMax - view.omMin) / omegaSpan,
+      (view.thMax - view.thMin) / thetaSpan,
+    ]);
+  }
 
-    // Snapshot into our own buffer so subsequent chunked `beginTapestry` calls
-    // never corrupt the currently displayed frame.
-    let target = this.lastPresentedFrame;
-    if (!target || target.rgba.length !== byteLen) {
-      target = {
-        width,
-        height,
-        rgba: new Uint8ClampedArray(new ArrayBuffer(byteLen)),
-      };
-      this.lastPresentedFrame = target;
-    } else {
-      target.width = width;
-      target.height = height;
-    }
-    target.rgba.set(rgba.subarray(0, byteLen));
-    this.lastPresentedKey = key;
-
+  private showFrame(frame: PresentedFrame): void {
+    this.lastPresentedFrame = frame;
+    this.setViewTransform(frame, frame);
     this.presentStoredFrame();
   }
 
@@ -776,11 +781,13 @@ export class TapestryRenderer {
     const ctx = this.gpuCtx;
     const pipeline = this.gpuPipeline;
     const sampler = this.gpuSampler;
+    const viewBuffer = this.gpuViewBuffer;
     if (
       !device ||
       !ctx ||
       !pipeline ||
       !sampler ||
+      !viewBuffer ||
       this.gpuCanvas.width <= 0 ||
       this.gpuCanvas.height <= 0
     ) {
@@ -806,6 +813,7 @@ export class TapestryRenderer {
           entries: [
             { binding: 0, resource: sampler },
             { binding: 1, resource: nextTex.createView() },
+            { binding: 2, resource: { buffer: viewBuffer } },
           ],
         });
         const oldTex = this.gpuTexture;
@@ -813,20 +821,20 @@ export class TapestryRenderer {
         this.gpuBindGroup = nextBindGroup;
         this.gpuTexW = frame.width;
         this.gpuTexH = frame.height;
+        this.uploadedGpuFrame = null;
         oldTex?.destroy();
       }
 
-      const uploadView = new Uint8Array(
-        frame.rgba.buffer,
-        frame.rgba.byteOffset,
-        frame.width * frame.height * 4,
-      );
-      device.queue.writeTexture(
-        { texture: this.gpuTexture },
-        uploadView,
-        { bytesPerRow: frame.width * 4, rowsPerImage: frame.height },
-        { width: frame.width, height: frame.height, depthOrArrayLayers: 1 },
-      );
+      if (this.uploadedGpuFrame !== frame) {
+        device.queue.writeTexture(
+          { texture: this.gpuTexture },
+          frame.rgba,
+          { bytesPerRow: frame.width * 4, rowsPerImage: frame.height },
+          { width: frame.width, height: frame.height, depthOrArrayLayers: 1 },
+        );
+        this.uploadedGpuFrame = frame;
+      }
+      device.queue.writeBuffer(viewBuffer, 0, this.viewTransform);
 
       const encoder = device.createCommandEncoder({ label: "tapestry-present-enc" });
       const pass = encoder.beginRenderPass({
@@ -851,28 +859,40 @@ export class TapestryRenderer {
   }
 
   private presentCanvas2d(frame: PresentedFrame): void {
-    if (!this.ensureOffscreenBuffer(frame.width, frame.height)) {
-      return;
-    }
-    if (!this.offscreenCtx || !this.offscreenCanvas || !this.offscreenImageData) {
-      return;
+    if (!this.ensureOffscreenBuffer(frame.width, frame.height) || !this.offscreenCtx) return;
+    if (this.uploadedCanvasFrame !== frame) {
+      this.offscreenCtx.putImageData(new ImageData(frame.rgba, frame.width, frame.height), 0, 0);
+      this.uploadedCanvasFrame = frame;
     }
 
-    this.offscreenImageData.data.set(frame.rgba);
-    this.offscreenCtx.putImageData(this.offscreenImageData, 0, 0);
-
-    const targetCtx = this.canvas2dCtx;
-    if (targetCtx && this.gpuCanvas.width > 0 && this.gpuCanvas.height > 0) {
-      targetCtx.imageSmoothingEnabled = true;
-      targetCtx.imageSmoothingQuality = "high";
-      targetCtx.drawImage(
-        this.offscreenCanvas,
-        0,
-        0,
-        this.gpuCanvas.width,
-        this.gpuCanvas.height,
-      );
+    if (this.canvas2dCtx) {
+      this.drawCanvasFrame(this.canvas2dCtx, this.gpuCanvas.width, this.gpuCanvas.height);
     }
+  }
+
+  private drawCanvasFrame(ctx: CanvasRenderingContext2D, width: number, height: number): void {
+    const image = this.offscreenCanvas;
+    if (!image) return;
+
+    const [x, y, sx, sy] = this.viewTransform;
+    const left = Math.max(0, x);
+    const top = Math.max(0, y);
+    const right = Math.min(1, x + sx);
+    const bottom = Math.min(1, y + sy);
+    if (left !== x || top !== y || right !== x + sx || bottom !== y + sy) {
+      ctx.fillStyle = OBSIDIAN_BG;
+      ctx.fillRect(0, 0, width, height);
+    }
+    if (right <= left || bottom <= top) return;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(
+      image,
+      left * image.width, top * image.height,
+      (right - left) * image.width, (bottom - top) * image.height,
+      (left - x) * width / sx, (top - y) * height / sy,
+      (right - left) * width / sx, (bottom - top) * height / sy,
+    );
   }
 
   private measurePillTextWidth(label: string): number {
@@ -1036,10 +1056,8 @@ export class TapestryRenderer {
     ctx.clearRect(0, 0, w, h);
 
     // Resilient fallback if WebGPU context was lost permanently after binding gpuCanvas.
-    if (this.fallbackToOverlayCanvas && this.offscreenCanvas && this.lastPresentedFrame) {
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = "high";
-      ctx.drawImage(this.offscreenCanvas, 0, 0, w, h);
+    if (this.fallbackToOverlayCanvas && this.lastPresentedFrame) {
+      this.drawCanvasFrame(ctx, w, h);
     }
 
     // 1. Reference Split-Compare Curtain
@@ -1064,7 +1082,7 @@ export class TapestryRenderer {
     this.drawAxes(ctx, opts, w, h);
 
     // 6. Subtle 2px Bottom Ultra-HD Refinement Progress Glow
-    if (this.refining && this.refineProgress < 1) {
+    if (this.isRefining() && this.refineProgress < 1) {
       this.drawRefinementGlow(ctx, w, h);
     }
 
@@ -1557,13 +1575,18 @@ export class TapestryRenderer {
 
   destroy(): void {
     this.destroyed = true;
-    this.refining = false;
+    this.referenceAbort?.abort();
+    this.workers?.destroy();
+    this.gpuDevice?.destroy();
     this.releaseWebGpuHandles();
     this.gpuCtx = null;
     this.canvas2dCtx = null;
     this.offscreenCanvas = null;
     this.offscreenCtx = null;
-    this.offscreenImageData = null;
+    this.uploadedCanvasFrame = null;
+    this.frameCache.clear();
+    this.referenceFrame = null;
+    this.activeJob = null;
     this.lastPresentedFrame = null;
   }
 }

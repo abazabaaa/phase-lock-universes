@@ -627,7 +627,7 @@ describe("TapestryRenderer coordinate mapping, landmark hit-testing, and progres
     renderer.destroy();
   });
 
-  it("runs interactive preview synchronously and chunked Ultra-HD refinement monotonically against real WASM", async () => {
+  it("refines monotonically without workers and reuses the completed view", async () => {
     const wasmPath = resolve(process.cwd(), "public/wasm/circle_wasm.wasm");
     const wasm = await CircleWasmBridge.fromBytes(readFileSync(wasmPath));
 
@@ -638,16 +638,8 @@ describe("TapestryRenderer coordinate mapping, landmark hit-testing, and progres
     expect(backend).toBe("canvas2d");
     renderer.resize(480, 240);
 
-    const view: TapestryView = { omMin: 0.08781, omMax: 0.94264, thMin: 0, thMax: 1 };
-
-    // Interactive preview settles synchronously in one call
-    renderer.scheduleRender(wasm, 1.3, 0, view, true);
-    expect(renderer.isRefining()).toBe(false);
-    expect(renderer.getRefinementProgress()).toBe(1);
-    expect(renderer.tickRefinement(wasm)).toBe(false);
-
-    // Idle settled render kicks off chunked HD refinement (96 cols/tick -> 5 ticks for 480px)
-    renderer.scheduleRender(wasm, 1.3, 0, view, false);
+    const view: TapestryView = { omMin: 0, omMax: 1, thMin: 0, thMax: 1 };
+    renderer.scheduleRender(wasm, 1.3, 0, view);
     expect(renderer.isRefining()).toBe(true);
     expect(renderer.getRefinementProgress()).toBe(0);
 
@@ -663,8 +655,10 @@ describe("TapestryRenderer coordinate mapping, landmark hit-testing, and progres
       expect(ticks).toBeLessThan(30);
     }
 
-    expect(ticks).toBe(5);
+    expect(ticks).toBeGreaterThan(1);
     expect(renderer.getRefinementProgress()).toBe(1);
+    renderer.scheduleRender(wasm, 1.3, 0, view);
+    expect(renderer.isRefining()).toBe(false);
     expect(renderer.tickRefinement(wasm)).toBe(false);
 
     renderer.destroy();
@@ -835,15 +829,15 @@ describe("TapestryRenderer coordinate mapping, landmark hit-testing, and progres
     await renderer.init();
     renderer.resize(480, 240);
 
-    const view: TapestryView = { omMin: 0.08781, omMax: 0.94264, thMin: 0, thMax: 1 };
-    renderer.scheduleRender(wasm, 1.3, 0, view, false);
+    const view: TapestryView = { omMin: 0, omMax: 1, thMin: 0, thMax: 1 };
+    renderer.scheduleRender(wasm, 1.3, 0, view);
     expect(renderer.isRefining()).toBe(true);
 
     wasm.dispose();
     expect(() => renderer.tickRefinement(wasm)).not.toThrow();
     expect(renderer.tickRefinement(wasm)).toBe(false);
     expect(renderer.isRefining()).toBe(false);
-    expect(() => renderer.scheduleRender(wasm, 1.3, 0, view, true)).not.toThrow();
+    expect(() => renderer.scheduleRender(wasm, 1.3, 0, view)).not.toThrow();
 
     renderer.destroy();
   });

@@ -41,7 +41,23 @@ pub fn step_delta(theta: f64, omega: f64, k: f64, a2: f64) -> f64 {
 /// Wrapped single step of the Bimodal Sine Circle Map into `[0, 1)`.
 #[inline]
 pub fn step(theta: f64, omega: f64, k: f64, a2: f64) -> f64 {
-    (theta + step_delta(theta, omega, k, a2)).rem_euclid(1.0)
+    wrap_phase(theta + step_delta(theta, omega, k, a2))
+}
+
+#[inline]
+fn wrap_phase(value: f64) -> f64 {
+    // The usual orbit only crosses one boundary. The subtraction in [1, 2)
+    // is exact, and the fallback preserves remainder semantics at -1 and
+    // outside these ranges.
+    if (0.0..1.0).contains(&value) {
+        value
+    } else if (1.0..2.0).contains(&value) {
+        value - 1.0
+    } else if value > -1.0 && value < 0.0 {
+        value + 1.0
+    } else {
+        value.rem_euclid(1.0)
+    }
 }
 
 /// Spatial derivative `f'(θ) = 1 - K cos(2πθ) - 2 a2 cos(4πθ)`.
@@ -149,7 +165,7 @@ pub fn critical_points(k: f64, a2: f64) -> Vec<f64> {
 /// Shortest distance between two phases on the unit circle `S¹ = [0, 1)`.
 #[inline]
 pub fn circle_dist(a: f64, b: f64) -> f64 {
-    let d = (a - b).abs().rem_euclid(1.0);
+    let d = wrap_phase((a - b).abs());
     d.min(1.0 - d)
 }
 
@@ -351,6 +367,113 @@ impl Default for TapestryConfig {
     }
 }
 
+const MAX_TAPESTRY_PERIOD: usize = 32;
+
+fn settle_tapestry_orbit(
+    mut theta: f64,
+    omega: f64,
+    k: f64,
+    a2: f64,
+    mut remaining: usize,
+) -> (f64, usize) {
+    while remaining > 0 {
+        let anchor = theta.to_bits();
+        let probe_len = remaining.min(MAX_TAPESTRY_PERIOD);
+        for period in 1..=probe_len {
+            theta = step(theta, omega, k, a2);
+            if theta.to_bits() == anchor && theta.is_finite() {
+                // A bit-identical return makes every successive finite orbit
+                // state repeat. Jump whole cycles without changing the state.
+                for _ in 0..remaining % period {
+                    theta = step(theta, omega, k, a2);
+                }
+                return (theta, period);
+            }
+        }
+        remaining -= probe_len;
+
+        // Let a potentially converging orbit settle before probing again.
+        let settle_len = remaining.min(3 * MAX_TAPESTRY_PERIOD);
+        for _ in 0..settle_len {
+            theta = step(theta, omega, k, a2);
+        }
+        remaining -= settle_len;
+    }
+    (theta, 0)
+}
+
+#[derive(Clone, Copy, Default)]
+struct TapestryOrbitSample {
+    theta: f64,
+    log_slope: f64,
+    delta: f64,
+}
+
+#[inline]
+fn tapestry_orbit_sample(theta: f64, omega: f64, k: f64, a2: f64) -> TapestryOrbitSample {
+    let log_slope = deriv(theta, k, a2).abs().max(1e-12).ln();
+    let delta = step_delta(theta, omega, k, a2);
+    TapestryOrbitSample {
+        theta: wrap_phase(theta + delta),
+        log_slope,
+        delta,
+    }
+}
+
+fn summarize_tapestry_cycle(
+    mut theta: f64,
+    omega: f64,
+    k: f64,
+    a2: f64,
+    period: usize,
+    n_plot: usize,
+) -> Option<IcSummary> {
+    if period == 0 {
+        return None;
+    }
+
+    let mut samples = [TapestryOrbitSample::default(); MAX_TAPESTRY_PERIOD];
+    let cycle = &mut samples[..period];
+    for sample in &mut *cycle {
+        *sample = tapestry_orbit_sample(theta, omega, k, a2);
+        theta = sample.theta;
+    }
+
+    // Replay the same sequential additions for byte-identical telemetry.
+    let mut lyap_sum = 0.0;
+    let mut delta_sum = 0.0;
+    for _ in 0..n_plot / period {
+        for sample in &*cycle {
+            lyap_sum += sample.log_slope;
+            delta_sum += sample.delta;
+        }
+    }
+    for sample in &cycle[..n_plot % period] {
+        lyap_sum += sample.log_slope;
+        delta_sum += sample.delta;
+    }
+
+    let lyap = lyap_sum / n_plot as f64;
+    if lyap > CHAOS_LYAP_THRESHOLD {
+        // An unstable exact cycle can still be classified as chaotic and need
+        // the original density histogram, so use the regular sampling loop.
+        return None;
+    }
+
+    let mut tail = [0.0; 64];
+    let tail_start = n_plot - tail.len();
+    for (i, theta) in tail.iter_mut().enumerate() {
+        *theta = cycle[(tail_start + i) % period].theta;
+    }
+    Some(IcSummary {
+        lyap,
+        winding: delta_sum / n_plot as f64,
+        period: detect_period(&tail, MAX_TAPESTRY_PERIOD, 2e-5),
+        chaotic: false,
+        tail,
+    })
+}
+
 /// Tapestry slice state supporting synchronous and chunked column rendering.
 pub struct TapestryState {
     pub config: TapestryConfig,
@@ -362,6 +485,8 @@ pub struct TapestryState {
     pub winding_den: Vec<i32>,
     pub period: Vec<i32>,
     pub bistable: Vec<u8>,
+    full_width: usize,
+    start_col: usize,
     ics: Vec<f64>,
     ic_hist: Vec<f64>,
     chaos_col: Vec<f64>,
@@ -387,6 +512,8 @@ impl TapestryState {
             winding_den: Vec::new(),
             period: Vec::new(),
             bistable: Vec::new(),
+            full_width: 0,
+            start_col: 0,
             ics: Vec::new(),
             ic_hist: Vec::new(),
             chaos_col: Vec::new(),
@@ -397,7 +524,15 @@ impl TapestryState {
 
     /// Initialize buffers and start a new chunked tapestry render.
     pub fn begin_tapestry(&mut self, cfg: TapestryConfig) {
-        let width = cfg.width.max(1);
+        self.begin_tapestry_strip(cfg, 0, cfg.width.max(1));
+    }
+
+    /// Render a half-open range of columns on the full configuration's Ω grid.
+    /// Buffer dimensions, telemetry, and progress are all strip-local.
+    pub fn begin_tapestry_strip(&mut self, cfg: TapestryConfig, start_col: usize, end_col: usize) {
+        let full_width = cfg.width.max(1);
+        let start_col = start_col.min(full_width);
+        let width = end_col.min(full_width).saturating_sub(start_col);
         let height = cfg.height.max(1);
         let n_plot = cfg.n_plot.max(64);
         let mut clean = cfg;
@@ -409,6 +544,8 @@ impl TapestryState {
             clean.th_max = 1.0;
         }
         self.config = clean;
+        self.full_width = full_width;
+        self.start_col = start_col;
         self.next_col = 0;
 
         let px_bytes = width * height * 4;
@@ -464,8 +601,10 @@ impl TapestryState {
         let cfg = self.config;
         let width = cfg.width;
         let height = cfg.height;
-        let omega = if width > 1 {
-            cfg.om_min + ((x as f64) / ((width - 1) as f64)) * (cfg.om_max - cfg.om_min)
+        let global_col = self.start_col + x;
+        let omega = if self.full_width > 1 {
+            cfg.om_min
+                + ((global_col as f64) / ((self.full_width - 1) as f64)) * (cfg.om_max - cfg.om_min)
         } else {
             0.5 * (cfg.om_min + cfg.om_max)
         };
@@ -487,56 +626,19 @@ impl TapestryState {
         let mut summaries: Vec<IcSummary> = Vec::with_capacity(self.ics.len());
 
         for ic_idx in 0..self.ics.len() {
-            let mut th = self.ics[ic_idx];
-            for _ in 0..n_trans {
-                th = step(th, omega, k, a2);
-            }
+            let (th, exact_period) = settle_tapestry_orbit(self.ics[ic_idx], omega, k, a2, n_trans);
+            let summary = summarize_tapestry_cycle(th, omega, k, a2, exact_period, n_plot)
+                .unwrap_or_else(|| self.sample_orbit_histogram(th, omega, y_scale));
 
-            self.ic_hist.fill(0.0);
-            let mut lyap_sum = 0.0_f64;
-            let mut delta_sum = 0.0_f64;
-            let mut tail = [0.0_f64; 64];
-            let tail_start = n_plot.saturating_sub(64);
-
-            for t in 0..n_plot {
-                let slope = deriv(th, k, a2).abs();
-                lyap_sum += slope.max(1e-12).ln();
-                let d = step_delta(th, omega, k, a2);
-                delta_sum += d;
-                th = (th + d).rem_euclid(1.0);
-
-                if t >= tail_start {
-                    tail[t - tail_start] = th;
-                }
-
-                if th >= th_min && th <= th_max {
-                    let yf = (th_max - th) * y_scale;
-                    let y0 = (yf.floor() as isize).clamp(0, (height - 1) as isize) as usize;
-                    let frac = (yf - (y0 as f64)).clamp(0.0, 1.0);
-                    let y1 = (y0 + 1).min(height - 1);
-                    self.ic_hist[y0] += 1.0 - frac;
-                    self.ic_hist[y1] += frac;
-                }
-            }
-
-            let lyap_i = lyap_sum / (n_plot as f64);
-            let winding_i = delta_sum / (n_plot as f64);
-            let chaotic_i = lyap_i > CHAOS_LYAP_THRESHOLD;
-            let period_i = if chaotic_i {
-                0
-            } else {
-                detect_period(&tail, 32, 2e-5)
-            };
-
-            if chaotic_i {
+            if summary.chaotic {
                 chaotic_ic_count += 1;
                 for y in 0..height {
                     self.chaos_col[y] += self.ic_hist[y];
                 }
-            } else if period_i > 0 {
+            } else if summary.period > 0 {
                 // Crisp sub-pixel anti-aliased ivory stroke at each settled cycle point.
-                let p = (period_i as usize).min(64);
-                for &pt in &tail[(64 - p)..64] {
+                let p = summary.period as usize;
+                for &pt in &summary.tail[(64 - p)..64] {
                     if pt >= th_min && pt <= th_max {
                         let yf = (th_max - pt) * y_scale;
                         let y_center = yf.round() as isize;
@@ -546,7 +648,8 @@ impl TapestryState {
                                 let dist = (yf - (yy as f64)).abs();
                                 if dist < 1.35 {
                                     // Smooth raised-cosine kernel (~1.35px radius) for crisp AA ivory lines.
-                                    let w = 0.5 * (1.0 + (std::f64::consts::PI * dist / 1.35).cos());
+                                    let w =
+                                        0.5 * (1.0 + (std::f64::consts::PI * dist / 1.35).cos());
                                     let idx = yy as usize;
                                     if w > self.per_col[idx] {
                                         self.per_col[idx] = w;
@@ -564,13 +667,7 @@ impl TapestryState {
                 }
             }
 
-            summaries.push(IcSummary {
-                lyap: lyap_i,
-                winding: winding_i,
-                period: period_i,
-                chaotic: chaotic_i,
-                tail,
-            });
+            summaries.push(summary);
         }
 
         let bistable = is_bistable(&summaries);
@@ -601,28 +698,29 @@ impl TapestryState {
         let qp_log_denom = (1.0 + 8.0_f64).ln();
 
         for y in 0..height {
+            let chaos = self.chaos_col[y];
+            let qp = self.qp_col[y];
+            let periodic = self.per_col[y];
+            if chaos == 0.0 && qp == 0.0 && periodic == 0.0 {
+                // begin_tapestry_strip already filled this pixel with BG_RGB.
+                continue;
+            }
             let mut rgb = [BG_RGB[0] as f64, BG_RGB[1] as f64, BG_RGB[2] as f64];
 
-            if chaotic_ic_count > 0 {
-                let c = self.chaos_col[y];
-                if c > 0.0 {
-                    let rel = c / chaos_expected;
-                    let t_raw = (1.0 + rel * 1.35).ln() / chaos_log_denom;
-                    let t = t_raw.clamp(0.0, 1.0).powf(1.18);
-                    rgb = sample_crimson_ramp(t);
-                }
+            if chaos > 0.0 {
+                let rel = chaos / chaos_expected;
+                let t_raw = (1.0 + rel * 1.35).ln() / chaos_log_denom;
+                let t = t_raw.clamp(0.0, 1.0).powf(1.18);
+                rgb = sample_crimson_ramp(t);
             }
 
             // Combine crisp locked periodic coverage + soft quasiperiodic/Cantor ivory mist.
-            let mut ivory_alpha = self.per_col[y];
-            if qp_ic_count > 0 {
-                let q = self.qp_col[y];
-                if q > 0.0 {
-                    let rel = q / qp_expected;
-                    let qa = ((1.0 + rel * 1.2).ln() / qp_log_denom).clamp(0.0, 1.0) * 0.55;
-                    if qa > ivory_alpha {
-                        ivory_alpha = qa;
-                    }
+            let mut ivory_alpha = periodic;
+            if qp > 0.0 {
+                let rel = qp / qp_expected;
+                let qa = ((1.0 + rel * 1.2).ln() / qp_log_denom).clamp(0.0, 1.0) * 0.55;
+                if qa > ivory_alpha {
+                    ivory_alpha = qa;
                 }
             }
 
@@ -641,7 +739,58 @@ impl TapestryState {
             self.rgba[off] = rgb[0].round().clamp(0.0, 255.0) as u8;
             self.rgba[off + 1] = rgb[1].round().clamp(0.0, 255.0) as u8;
             self.rgba[off + 2] = rgb[2].round().clamp(0.0, 255.0) as u8;
-            self.rgba[off + 3] = 255;
+        }
+    }
+
+    fn sample_orbit_histogram(&mut self, mut theta: f64, omega: f64, y_scale: f64) -> IcSummary {
+        let TapestryConfig {
+            k,
+            a2,
+            height,
+            th_min,
+            th_max,
+            n_plot,
+            ..
+        } = self.config;
+        self.ic_hist.fill(0.0);
+        let mut lyap_sum = 0.0;
+        let mut delta_sum = 0.0;
+        let mut tail = [0.0; 64];
+        let tail_start = n_plot - tail.len();
+
+        for t in 0..n_plot {
+            let sample = tapestry_orbit_sample(theta, omega, k, a2);
+            lyap_sum += sample.log_slope;
+            delta_sum += sample.delta;
+            theta = sample.theta;
+
+            if t >= tail_start {
+                tail[t - tail_start] = theta;
+            }
+
+            if theta >= th_min && theta <= th_max {
+                let yf = (th_max - theta) * y_scale;
+                let y0 = (yf as usize).min(height - 1);
+                let frac = (yf - (y0 as f64)).clamp(0.0, 1.0);
+                let y1 = (y0 + 1).min(height - 1);
+                self.ic_hist[y0] += 1.0 - frac;
+                self.ic_hist[y1] += frac;
+            }
+        }
+
+        let lyap = lyap_sum / n_plot as f64;
+        let chaotic = lyap > CHAOS_LYAP_THRESHOLD;
+        let period = if chaotic {
+            0
+        } else {
+            detect_period(&tail, MAX_TAPESTRY_PERIOD, 2e-5)
+        };
+        IcSummary {
+            lyap,
+            winding: delta_sum / n_plot as f64,
+            period,
+            chaotic,
+            tail,
         }
     }
 }
@@ -1361,6 +1510,45 @@ mod tests {
             "expected chaotic divergence > 0.05, got max_sep={}",
             chaotic.max_separation
         );
+    }
+
+    #[test]
+    fn cached_tapestry_cycle_matches_sequential_orbit() {
+        const N_TRANS: usize = 407;
+        const N_PLOT: usize = 1153;
+        let mut state = TapestryState::new();
+        for (omega, k, period) in [(0.0, 0.7, 1), (0.5, 0.0, 2)] {
+            state.begin_tapestry(TapestryConfig {
+                k,
+                width: 1,
+                height: 8,
+                n_trans: N_TRANS,
+                n_plot: N_PLOT,
+                ..TapestryConfig::default()
+            });
+
+            let mut sequential = 0.0;
+            for _ in 0..N_TRANS {
+                sequential = step(sequential, omega, k, 0.0);
+            }
+            let (phase, exact_period) = settle_tapestry_orbit(0.0, omega, k, 0.0, N_TRANS);
+            assert_eq!(exact_period, period);
+            assert_eq!(phase.to_bits(), sequential.to_bits());
+
+            let cached = summarize_tapestry_cycle(phase, omega, k, 0.0, period, N_PLOT).unwrap();
+            let regular = state.sample_orbit_histogram(sequential, omega, 7.0);
+            assert_eq!(cached.lyap.to_bits(), regular.lyap.to_bits());
+            assert_eq!(cached.winding.to_bits(), regular.winding.to_bits());
+            assert_eq!(cached.period, regular.period);
+            assert_eq!(
+                cached.tail.map(f64::to_bits),
+                regular.tail.map(f64::to_bits)
+            );
+        }
+
+        let (phase, period) = settle_tapestry_orbit(0.0, 0.0, 3.0, 0.0, N_TRANS);
+        assert_eq!(period, 1);
+        assert!(summarize_tapestry_cycle(phase, 0.0, 3.0, 0.0, period, N_PLOT).is_none());
     }
 
     #[test]

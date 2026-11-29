@@ -62,7 +62,7 @@ pnpm install
 pnpm run dev
 ```
 
-Vite compiles `circle-wasm` into `web/public/wasm/circle_wasm.wasm` automatically and serves the app at `http://127.0.0.1:5174`.
+The dev and production build scripts compile `circle-wasm` and generate a lossless 1600 × 900 startup frame for the default view. Vite serves the dev app at `http://127.0.0.1:5174`. Other views are computed on demand in Web Workers, with a main-thread fallback when workers are unavailable.
 
 ### Production Build & Preview
 
@@ -123,7 +123,9 @@ web/
     fieldGuide.ts          5 interactive discovery goals with persistent storage
     dogfoodStore.ts        Team bookmarks + bounds-clamped URL hash codec
     gestureController.ts   Multi-touch pinch/pan/tap/wheel pointer controller
-    tapestryRenderer.ts    Progressive WebGPU / Canvas2D tapestry + compare curtain + overlay
+    tapestryRenderer.ts    WebGPU / Canvas2D tapestry presentation, frame cache, and overlays
+    tapestryWorkerPool.ts  Parallel WASM rasterization of the current view
+    atlasWorkerClient.ts   Background computation of the 2D Universe Atlas
     panels/                BeatClockPanel, FoldingCurvePanel, UniverseAtlasPanel
     main.ts                Application shell, responsive HUD, drawers & keyboard wiring
 docs/

@@ -32,6 +32,21 @@ export interface CircleWasmExports extends WebAssembly.Exports {
     nTrans: number,
     nPlot: number,
   ): void;
+  tapestry_begin_strip(
+    handle: number,
+    k: number,
+    a2: number,
+    omMin: number,
+    omMax: number,
+    thMin: number,
+    thMax: number,
+    width: number,
+    height: number,
+    nTrans: number,
+    nPlot: number,
+    startCol: number,
+    endCol: number,
+  ): void;
   tapestry_step(handle: number, maxCols: number): number;
   tapestry_compute(
     handle: number,
@@ -188,6 +203,7 @@ const REQUIRED_EXPORTS: readonly (keyof CircleWasmExports)[] = [
   "circle_deriv",
   "circle_min_deriv",
   "tapestry_begin",
+  "tapestry_begin_strip",
   "tapestry_step",
   "tapestry_compute",
   "tapestry_rgba_ptr",
@@ -260,23 +276,26 @@ export class CircleWasmBridge {
     return new CircleWasmBridge(validateExports(instance.exports));
   }
 
-  /** Instantiate from a URL using streaming compilation with clean ArrayBuffer fallback. */
-  static async fromUrl(url: string): Promise<CircleWasmBridge> {
+  /** Share compiled code across threads, with a separate engine and memory in each. */
+  static async fromModule(module: WebAssembly.Module): Promise<CircleWasmBridge> {
+    const instance = await WebAssembly.instantiate(module);
+    return new CircleWasmBridge(validateExports(instance.exports));
+  }
+
+  static async compileFromUrl(url: string): Promise<WebAssembly.Module> {
     const response = await fetch(url);
     if (!response.ok) {
       throw new Error(`Failed to fetch WASM from ${url}: ${response.status} ${response.statusText}`);
     }
-    if (typeof WebAssembly.instantiateStreaming === "function") {
-      try {
-        const cloned = response.clone();
-        const { instance } = await WebAssembly.instantiateStreaming(cloned);
-        return new CircleWasmBridge(validateExports(instance.exports));
-      } catch {
-        // Fallback when dev/static server omits `application/wasm` MIME type.
-      }
+    if (typeof WebAssembly.compileStreaming === "function" &&
+        response.headers.get("content-type") === "application/wasm") {
+      return WebAssembly.compileStreaming(response);
     }
-    const bytes = await response.arrayBuffer();
-    return CircleWasmBridge.fromBytes(bytes);
+    return WebAssembly.compile(await response.arrayBuffer());
+  }
+
+  static async fromUrl(url: string): Promise<CircleWasmBridge> {
+    return CircleWasmBridge.fromModule(await CircleWasmBridge.compileFromUrl(url));
   }
 
   private assertAlive(): number {
@@ -333,6 +352,32 @@ export class CircleWasmBridge {
       params.nTrans >>> 0,
       params.nPlot >>> 0,
     );
+  }
+
+  beginTapestryStrip(params: TapestryParams, startCol: number, endCol: number): void {
+    this.ex.tapestry_begin_strip(
+      this.assertAlive(),
+      params.k,
+      params.a2,
+      params.omMin,
+      params.omMax,
+      params.thMin,
+      params.thMax,
+      params.width >>> 0,
+      params.height >>> 0,
+      params.nTrans >>> 0,
+      params.nPlot >>> 0,
+      startCol >>> 0,
+      endCol >>> 0,
+    );
+  }
+
+  /** Copy a packed full frame or strip for retention or transfer to another thread. */
+  copyTapestryRgba(): Uint8ClampedArray<ArrayBuffer> {
+    const h = this.assertAlive();
+    const ptr = this.ex.tapestry_rgba_ptr(h) >>> 0;
+    const len = this.ex.tapestry_rgba_len(h) >>> 0;
+    return new Uint8ClampedArray(this.buffer(), ptr, len).slice();
   }
 
   /** Advances chunked tapestry render by up to `maxCols` columns. Returns remaining columns. */

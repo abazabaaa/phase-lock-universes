@@ -127,22 +127,62 @@ pub unsafe extern "C" fn tapestry_begin(
     n_trans: u32,
     n_plot: u32,
 ) {
-    if handle.is_null() {
-        return;
-    }
-    let h = &mut *handle;
-    h.tapestry.begin_tapestry(TapestryConfig {
+    tapestry_begin_strip(
+        handle,
         k,
         a2,
         om_min,
         om_max,
         th_min,
         th_max,
-        width: width as usize,
-        height: height as usize,
-        n_trans: n_trans as usize,
-        n_plot: n_plot as usize,
-    });
+        width,
+        height,
+        n_trans,
+        n_plot,
+        0,
+        width.max(1),
+    );
+}
+
+/// Start a strip in `[start_col, end_col)` on the full-width Ω grid.
+/// All buffer dimensions and progress counts are local to the strip.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tapestry_begin_strip(
+    handle: *mut EngineHandle,
+    k: f64,
+    a2: f64,
+    om_min: f64,
+    om_max: f64,
+    th_min: f64,
+    th_max: f64,
+    width: u32,
+    height: u32,
+    n_trans: u32,
+    n_plot: u32,
+    start_col: u32,
+    end_col: u32,
+) {
+    if handle.is_null() {
+        return;
+    }
+    let h = &mut *handle;
+    h.tapestry.begin_tapestry_strip(
+        TapestryConfig {
+            k,
+            a2,
+            om_min,
+            om_max,
+            th_min,
+            th_max,
+            width: width as usize,
+            height: height as usize,
+            n_trans: n_trans as usize,
+            n_plot: n_plot as usize,
+        },
+        start_col as usize,
+        end_col as usize,
+    );
 }
 
 #[no_mangle]
@@ -512,6 +552,56 @@ pub unsafe extern "C" fn twin_cobweb_b_len(handle: *const EngineHandle) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tapestry_strips_match_the_full_omega_grid() {
+        unsafe {
+            let full = engine_create();
+            let strip = engine_create();
+            let (width, height) = (97, 55);
+            tapestry_compute(
+                full, 2.0, -0.24, 0.128, 0.912, 0.15, 0.81, width, height, 200, 300,
+            );
+            let full_rgba = std::slice::from_raw_parts(
+                tapestry_rgba_ptr(full),
+                tapestry_rgba_len(full) as usize,
+            );
+
+            for (start, end) in [(0, 17), (17, 18), (18, 71), (71, width)] {
+                tapestry_begin_strip(
+                    strip, 2.0, -0.24, 0.128, 0.912, 0.15, 0.81, width, height, 200, 300, start,
+                    end,
+                );
+                let strip_width = end - start;
+                assert_eq!(tapestry_width(strip), strip_width);
+                assert_eq!(tapestry_height(strip), height);
+                assert_eq!(tapestry_step(strip, 0), strip_width);
+                while tapestry_step(strip, 7) > 0 {}
+                assert_eq!(tapestry_done_cols(strip), strip_width);
+                let rgba = std::slice::from_raw_parts(
+                    tapestry_rgba_ptr(strip),
+                    tapestry_rgba_len(strip) as usize,
+                );
+                assert_eq!(rgba.len(), (strip_width * height * 4) as usize);
+                for (y, row) in rgba.chunks_exact((strip_width * 4) as usize).enumerate() {
+                    let offset = y * width as usize;
+                    assert_eq!(
+                        row,
+                        &full_rgba[(offset + start as usize) * 4..(offset + end as usize) * 4],
+                    );
+                }
+
+                let full_periods = &(*full).tapestry.period;
+                assert_eq!(
+                    (*strip).tapestry.period,
+                    full_periods[start as usize..end as usize]
+                );
+            }
+
+            engine_destroy(strip);
+            engine_destroy(full);
+        }
+    }
 
     #[test]
     fn ffi_lifecycle_tapestry_atlas_probe_and_twin() {

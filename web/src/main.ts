@@ -1,3 +1,4 @@
+import { AtlasWorkerClient, type AtlasFrame } from "./atlasWorkerClient";
 import {
   BOOKMARK_ITEM_PREFIX,
   BOOKMARKS_STORAGE_KEY,
@@ -36,11 +37,13 @@ import {
 import { BeatClockPanel } from "./panels/beatClockPanel";
 import { FoldingCurvePanel } from "./panels/foldingCurvePanel";
 import { UniverseAtlasPanel } from "./panels/universeAtlasPanel";
+import { isReferenceTapestry } from "./referenceTapestry";
 import {
   TapestryRenderer,
   type TapestryOverlayOptions,
   type TapestryView,
 } from "./tapestryRenderer";
+import { TapestryWorkerPool } from "./tapestryWorkerPool";
 import {
   CircleWasmBridge,
   type ProbeTelemetry,
@@ -56,12 +59,11 @@ const ATLAS_WIDTH = 240;
 const ATLAS_HEIGHT = 160;
 const ATLAS_K_MIN = 0.0;
 const ATLAS_K_MAX = 3.2;
-const ATLAS_ROWS_PER_FRAME = 16;
+const ATLAS_FALLBACK_ROWS_PER_FRAME = 2;
 
 const MAX_ZOOM = 2000;
 const TWIN_EPS0 = 1e-4;
 const BEAT_STEP_INTERVAL_SEC = 0.145;
-const HD_DEBOUNCE_MS = 140;
 const ATLAS_DEBOUNCE_MS = 110;
 const HASH_SYNC_DEBOUNCE_MS = 180;
 
@@ -367,10 +369,16 @@ async function boot(): Promise<void> {
   const metaEnv = (import.meta as ImportMeta & { env?: { BASE_URL?: string } }).env;
   const assetBase = metaEnv?.BASE_URL ?? "/";
   const wasmUrl = `${assetBase}wasm/circle_wasm.wasm`;
+  const renderer = new TapestryRenderer(gpuCanvas, overlayCanvas, assetBase, updateBackendBadge);
+  if (isReferenceTapestry(state.k, state.a2, state.view)) renderer.preloadReference();
+  const backendReady = renderer.init();
+  let module: WebAssembly.Module;
   let wasm: CircleWasmBridge;
   try {
-    wasm = await CircleWasmBridge.fromUrl(wasmUrl);
+    module = await CircleWasmBridge.compileFromUrl(wasmUrl);
+    wasm = await CircleWasmBridge.fromModule(module);
   } catch (err) {
+    renderer.destroy();
     const message = err instanceof Error ? err.message : String(err);
     conceptRegimeBadge.textContent = "Engine Error";
     conceptRegimeBadge.dataset.tone = "crimson";
@@ -380,8 +388,9 @@ async function boot(): Promise<void> {
     return;
   }
 
-  const renderer = new TapestryRenderer(gpuCanvas, overlayCanvas, updateBackendBadge);
-  const activeBackend = await renderer.init();
+  renderer.setWorkers(new TapestryWorkerPool(module));
+  const atlasWorker = new AtlasWorkerClient(module);
+  const activeBackend = await backendReady;
   updateBackendBadge(activeBackend);
 
   // Load original reference image for Compare Ref curtain
@@ -413,10 +422,11 @@ async function boot(): Promise<void> {
   let overlayDirty = true;
   let probesDirty = true;
   let atlasDirty = true;
+  let atlasFrame: AtlasFrame | null = null;
   let atlasRemainingRows = 0;
-  let renderedAtlasA2 = Number.NaN;
+  let requestedAtlasA2 = Number.NaN;
 
-  let hdDebounceTimer: number | null = null;
+  let renderRequestId: number | null = null;
   let atlasDebounceTimer: number | null = null;
   let hashDebounceTimer: number | null = null;
   let draggingCompareDivider = false;
@@ -496,51 +506,52 @@ async function boot(): Promise<void> {
   }
 
   function scheduleInteractiveTapestryRender(): void {
-    if (!isEngineReady()) return;
-    if (hdDebounceTimer !== null) {
-      window.clearTimeout(hdDebounceTimer);
-    }
-    renderer.scheduleRender(wasm, state.k, state.a2, state.view, true);
-    hdDebounceTimer = window.setTimeout(() => {
-      hdDebounceTimer = null;
-      if (!isEngineReady()) return;
-      renderer.scheduleRender(wasm, state.k, state.a2, state.view, false);
-      updateLiveStatusPill();
-    }, HD_DEBOUNCE_MS);
-    updateLiveStatusPill();
+    if (!isEngineReady() || renderRequestId !== null) return;
+    renderRequestId = window.requestAnimationFrame(() => {
+      renderRequestId = null;
+      scheduleSettledTapestryRender();
+    });
   }
 
   function scheduleSettledTapestryRender(): void {
     if (!isEngineReady()) return;
-    if (hdDebounceTimer !== null) {
-      window.clearTimeout(hdDebounceTimer);
-      hdDebounceTimer = null;
+    if (renderRequestId !== null) {
+      window.cancelAnimationFrame(renderRequestId);
+      renderRequestId = null;
     }
-    renderer.scheduleRender(wasm, state.k, state.a2, state.view, false);
+    renderer.scheduleRender(wasm, state.k, state.a2, state.view);
+    overlayDirty = true;
     updateLiveStatusPill();
   }
 
   function startAtlasRender(immediate: boolean): void {
     if (!isEngineReady()) return;
-    if (Math.abs(state.a2 - renderedAtlasA2) < 1e-4 && atlasRemainingRows === 0) {
-      return;
-    }
     if (atlasDebounceTimer !== null) {
       window.clearTimeout(atlasDebounceTimer);
       atlasDebounceTimer = null;
     }
+    if (Math.abs(state.a2 - requestedAtlasA2) < 1e-4) return;
+
     const launch = (): void => {
       if (!isEngineReady()) return;
-      renderedAtlasA2 = state.a2;
-      wasm.beginAtlas({
+      const params = {
         a2: state.a2,
         width: ATLAS_WIDTH,
         height: ATLAS_HEIGHT,
         kMin: ATLAS_K_MIN,
         kMax: ATLAS_K_MAX,
-      });
-      atlasRemainingRows = wasm.stepAtlas(ATLAS_ROWS_PER_FRAME);
-      atlasDirty = true;
+      };
+      requestedAtlasA2 = params.a2;
+      atlasRemainingRows = 0;
+      const fallback = (): void => {
+        if (!isEngineReady()) return;
+        wasm.beginAtlas(params);
+        atlasRemainingRows = ATLAS_HEIGHT;
+      };
+      if (!atlasWorker.render(params, (frame) => {
+        atlasFrame = frame;
+        atlasDirty = true;
+      }, fallback)) fallback();
     };
 
     if (immediate) {
@@ -1909,12 +1920,13 @@ async function boot(): Promise<void> {
   renderFieldGuideUI(fieldGuide.getState());
   renderBookmarksUI();
   refreshProbeAndUI(true, false);
-  startAtlasRender(true);
   scheduleSettledTapestryRender();
+  startAtlasRender(true);
 
   // Main animation & progressive refinement loop
   let lastFrameMs = performance.now();
   let beatAccumulatorSec = 0;
+  let lastRefinementProgress = -1;
 
   function frame(nowMs: number): void {
     if (!isEngineReady()) {
@@ -1925,19 +1937,21 @@ async function boot(): Promise<void> {
     const dtSec = clamp((nowMs - lastFrameMs) / 1000, 0, 0.1);
     lastFrameMs = nowMs;
 
-    // 1. Progressive Ultra-HD tapestry refinement
-    if (renderer.isRefining()) {
-      renderer.tickRefinement(wasm);
+    renderer.tickRefinement(wasm);
+    const refinementProgress = renderer.getRefinementProgress();
+    if (refinementProgress !== lastRefinementProgress) {
+      lastRefinementProgress = refinementProgress;
       overlayDirty = true;
-      if (!renderer.isRefining()) {
-        updateLiveStatusPill();
-      }
+      if (refinementProgress === 1) updateLiveStatusPill();
     }
 
-    // 2. Progressive 2D Atlas refinement
-    if (atlasRemainingRows > 0 && isEngineReady()) {
-      atlasRemainingRows = wasm.stepAtlas(ATLAS_ROWS_PER_FRAME);
-      atlasDirty = true;
+    if (atlasRemainingRows > 0) {
+      atlasRemainingRows = wasm.stepAtlas(ATLAS_FALLBACK_ROWS_PER_FRAME);
+      if (atlasRemainingRows % 8 === 0) {
+        const { width, height, doneRows, rgba } = wasm.getAtlasBuffers();
+        atlasFrame = { width, height, doneRows, rgba: rgba.slice() };
+        atlasDirty = true;
+      }
     }
 
     // 3. Live beat clock & twin-walker stepping when unpaused
@@ -1970,18 +1984,15 @@ async function boot(): Promise<void> {
     }
 
     if (atlasDirty && isEngineReady()) {
-      const atlasBuffers = wasm.getAtlasBuffers();
-      if (atlasBuffers.width > 0 && atlasBuffers.height > 0) {
-        atlasPanel.render(
-          atlasBuffers,
-          state.probeOmega,
-          state.k,
-          ATLAS_K_MIN,
-          ATLAS_K_MAX,
-          state.mathLens,
-          pulsePhase,
-        );
-      }
+      atlasPanel.render(
+        atlasFrame,
+        state.probeOmega,
+        state.k,
+        ATLAS_K_MIN,
+        ATLAS_K_MAX,
+        state.mathLens,
+        pulsePhase,
+      );
       atlasDirty = false;
     }
 
@@ -2001,9 +2012,9 @@ async function boot(): Promise<void> {
       window.cancelAnimationFrame(rafId);
       rafId = null;
     }
-    if (hdDebounceTimer !== null) {
-      window.clearTimeout(hdDebounceTimer);
-      hdDebounceTimer = null;
+    if (renderRequestId !== null) {
+      window.cancelAnimationFrame(renderRequestId);
+      renderRequestId = null;
     }
     if (atlasDebounceTimer !== null) {
       window.clearTimeout(atlasDebounceTimer);
@@ -2021,6 +2032,7 @@ async function boot(): Promise<void> {
     resizeObserver.disconnect();
     stageGesture.destroy();
     atlasPanel.destroy();
+    atlasWorker.destroy();
     renderer.destroy();
     wasm.dispose();
   });
