@@ -15,16 +15,25 @@ export type { StorageLike };
 
 export const BOOKMARKS_STORAGE_KEY = "phase-lock-universes:bookmarks:v1";
 
+/**
+ * Exact simulation parameter & viewport bounds matching UI sliders and wheel zoom cap:
+ * - Pull Strength slider: `[0, 3.2]`
+ * - Pulse Tilt slider: `[-0.45, 0.45]`
+ * - Zoom cap `2000x`: `minSpan = 1 / 2000 = 0.0005`
+ * - Reference comparison split slider: `[0.05, 0.95]`
+ */
 export const SIM_STATE_BOUNDS = {
   kMin: 0,
-  kMax: 4.0,
-  a2Min: -1.0,
-  a2Max: 1.0,
+  kMax: 3.2,
+  a2Min: -0.45,
+  a2Max: 0.45,
   omegaMin: 0,
   omegaMax: 1.0,
   thetaMin: 0,
   thetaMax: 1.0,
-  minSpan: 1e-5,
+  minSpan: 0.0005,
+  compareSplitMin: 0.05,
+  compareSplitMax: 0.95,
 } as const;
 
 export type SimUniverseId = UniversePresetId | "custom";
@@ -40,6 +49,9 @@ export interface SimUrlState {
   probeOmega: number;
   cropMode?: CropMode;
   mathLens?: boolean;
+  compareSplit?: number | null;
+  paused?: boolean;
+  pinLocked?: boolean;
 }
 
 export interface DogfoodBookmark {
@@ -89,6 +101,14 @@ function parseFiniteParam(raw: string | null): number | null {
   if (trimmed === "") return null;
   const num = Number(trimmed);
   return Number.isFinite(num) ? num : null;
+}
+
+function parseBooleanParam(raw: string | null): boolean | null {
+  if (raw === null) return null;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "1" || normalized === "true") return true;
+  if (normalized === "0" || normalized === "false") return false;
+  return null;
 }
 
 function normalizePair(
@@ -174,6 +194,27 @@ export function sanitizeSimUrlState(state: SimUrlState): SimUrlState {
   if (typeof state.mathLens === "boolean") {
     sanitized.mathLens = state.mathLens;
   }
+  if (state.compareSplit === null) {
+    sanitized.compareSplit = null;
+  } else if (
+    typeof state.compareSplit === "number" &&
+    Number.isFinite(state.compareSplit)
+  ) {
+    sanitized.compareSplit = roundClean(
+      clamp(
+        state.compareSplit,
+        SIM_STATE_BOUNDS.compareSplitMin,
+        SIM_STATE_BOUNDS.compareSplitMax,
+      ),
+      4,
+    );
+  }
+  if (typeof state.paused === "boolean") {
+    sanitized.paused = state.paused;
+  }
+  if (typeof state.pinLocked === "boolean") {
+    sanitized.pinLocked = state.pinLocked;
+  }
 
   return sanitized;
 }
@@ -197,6 +238,15 @@ export function encodeStateHash(state: SimUrlState): string {
   }
   if (typeof clean.mathLens === "boolean") {
     params.set("math", clean.mathLens ? "1" : "0");
+  }
+  if (typeof clean.compareSplit === "number") {
+    params.set("cmp", String(clean.compareSplit));
+  }
+  if (typeof clean.paused === "boolean") {
+    params.set("pause", clean.paused ? "1" : "0");
+  }
+  if (typeof clean.pinLocked === "boolean") {
+    params.set("pin", clean.pinLocked ? "1" : "0");
   }
   return `#${params.toString()}`;
 }
@@ -320,12 +370,50 @@ export function decodeStateHash(hash: string): Partial<SimUrlState> | null {
     foundAny = true;
   }
 
-  const rawMath = params.get("math") ?? params.get("mathLens");
-  if (rawMath === "1" || rawMath === "true") {
-    out.mathLens = true;
+  const parsedMath = parseBooleanParam(params.get("math") ?? params.get("mathLens"));
+  if (parsedMath !== null) {
+    out.mathLens = parsedMath;
     foundAny = true;
-  } else if (rawMath === "0" || rawMath === "false") {
-    out.mathLens = false;
+  }
+
+  const rawCompare = params.get("cmp") ?? params.get("compareSplit");
+  if (rawCompare !== null) {
+    const trimmed = rawCompare.trim().toLowerCase();
+    if (
+      trimmed === "off" ||
+      trimmed === "null" ||
+      trimmed === "none" ||
+      trimmed === "false"
+    ) {
+      out.compareSplit = null;
+      foundAny = true;
+    } else {
+      const parsedCmp = parseFiniteParam(rawCompare);
+      if (parsedCmp !== null) {
+        out.compareSplit = roundClean(
+          clamp(
+            parsedCmp,
+            SIM_STATE_BOUNDS.compareSplitMin,
+            SIM_STATE_BOUNDS.compareSplitMax,
+          ),
+          4,
+        );
+        foundAny = true;
+      }
+    }
+  }
+
+  const parsedPaused = parseBooleanParam(params.get("pause") ?? params.get("paused"));
+  if (parsedPaused !== null) {
+    out.paused = parsedPaused;
+    foundAny = true;
+  }
+
+  const parsedPinLocked = parseBooleanParam(
+    params.get("pin") ?? params.get("pinLocked"),
+  );
+  if (parsedPinLocked !== null) {
+    out.pinLocked = parsedPinLocked;
     foundAny = true;
   }
 
@@ -378,6 +466,7 @@ function parsePersistedBookmark(raw: unknown): DogfoodBookmark | null {
 export class DogfoodStore {
   private readonly storage: StorageLike | null;
   private readonly now: () => string;
+  private readonly instanceToken: string;
   private bookmarks: DogfoodBookmark[] = [];
   private idCounter = 0;
 
@@ -387,13 +476,32 @@ export class DogfoodStore {
   ) {
     this.storage = storage === undefined ? resolveDefaultStorage() : storage;
     this.now = now;
+    this.instanceToken = Math.random().toString(36).slice(2, 8);
     this.load();
   }
 
   /**
-   * Adds a new bookmark (stored newest-first) and persists it to storage.
+   * Re-reads the authoritative bookmark list from storage (for cross-tab `storage` events
+   * and before mutating) and returns a defensive copy.
+   */
+  syncFromStorage(): DogfoodBookmark[] {
+    const fresh = this.readFromStorage();
+    if (fresh !== null) {
+      this.bookmarks = fresh;
+    }
+    return this.list();
+  }
+
+  /**
+   * Adds a new bookmark (stored newest-first) using a fresh storage read so sibling-tab
+   * additions are preserved and sibling-tab deletions are never resurrected.
    */
   add(input: AddBookmarkInput): DogfoodBookmark {
+    const fresh = this.readFromStorage();
+    if (fresh !== null) {
+      this.bookmarks = fresh;
+    }
+
     const title = input.title.trim() || "Untitled Observation";
     const note = (input.note ?? "").trim();
     const conceptualSummary = input.conceptualSummary.trim();
@@ -413,9 +521,15 @@ export class DogfoodStore {
   }
 
   /**
-   * Removes a bookmark by id. Returns `true` when an entry was deleted.
+   * Removes a bookmark by id using a fresh storage read so sibling-tab notes are never clobbered.
+   * Returns `true` when an entry was deleted.
    */
   remove(id: string): boolean {
+    const fresh = this.readFromStorage();
+    if (fresh !== null) {
+      this.bookmarks = fresh;
+    }
+
     const before = this.bookmarks.length;
     this.bookmarks = this.bookmarks.filter((bm) => bm.id !== id);
     if (this.bookmarks.length !== before) {
@@ -460,24 +574,31 @@ export class DogfoodStore {
   private nextId(): string {
     this.idCounter += 1;
     const stamp = Date.now().toString(36);
-    return `bm-${stamp}-${this.idCounter}`;
+    return `bm-${stamp}-${this.instanceToken}-${this.idCounter}`;
   }
 
-  private load(): void {
-    if (!this.storage) return;
+  private readFromStorage(): DogfoodBookmark[] | null {
+    if (!this.storage) return null;
     try {
       const raw = this.storage.getItem(BOOKMARKS_STORAGE_KEY);
-      if (!raw) return;
+      if (!raw) return [];
       const parsed: unknown = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return;
+      if (!Array.isArray(parsed)) return [];
       const restored: DogfoodBookmark[] = [];
       for (const item of parsed) {
         const clean = parsePersistedBookmark(item);
         if (clean) restored.push(clean);
       }
-      this.bookmarks = restored;
+      return restored;
     } catch {
-      this.bookmarks = [];
+      return [];
+    }
+  }
+
+  private load(): void {
+    const fresh = this.readFromStorage();
+    if (fresh !== null) {
+      this.bookmarks = fresh;
     }
   }
 

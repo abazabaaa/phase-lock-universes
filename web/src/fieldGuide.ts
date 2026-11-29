@@ -1,9 +1,13 @@
 /**
  * Interactive Field Guide discovery tracker with deterministic, immediate evaluation
- * (works even when simulation is paused) and injectable storage persistence.
+ * (works even when simulation is paused) and cross-tab safe injectable storage persistence.
  */
 
-import { CHAOS_STRETCH_THRESHOLD, type ProbeSample } from "./ontology";
+import {
+  CHAOS_STRETCH_THRESHOLD,
+  computeMinSlope,
+  type ProbeSample,
+} from "./ontology";
 
 export interface StorageLike {
   getItem(key: string): string | null;
@@ -67,35 +71,35 @@ export const FIELD_GUIDE_GOALS: readonly FieldGuideGoalDefinition[] = [
     title: "Cross the Half-Beat Bridge",
     prompt:
       "Probe the calm central bridge where the rhythm locks into 1 turn every 2 kicks.",
-    hint: "Click the center of the Reference Tapestry or jump to the Half-Beat Bridge waypoint.",
+    hint: "Click the center of the Reference Tapestry or use the 1:2 Bridge waypoint.",
   },
   {
     id: "cliff-edge",
     title: "Stand on a Tipping Cliff",
     prompt:
       "Probe right on a tipping cliff or step directly from a locked ivory band into crimson turbulence.",
-    hint: "Glide slowly past the edge of the Calm Home Lock where steady ribbons suddenly dissolve into crimson.",
+    hint: "Use the Cliff Edge waypoint, or glide slowly past Calm Lock toward Crimson Fold where steady ribbons dissolve into turbulence.",
   },
   {
     id: "hidden-island",
     title: "Discover a Hidden Storm Island",
     prompt:
       "Zoom in at least 3x and probe a calm or split-beat island tucked inside the crimson storm.",
-    hint: "Zoom closely into the Quarter-Turn Spark Island or Split-Beat Eyes and rest the probe on an ivory thread.",
+    hint: "Use the 1:4 Island or 1:3 Eyes waypoint (or zoom closely into the storm) and rest the probe on an ivory thread.",
   },
   {
     id: "critical-crossing",
     title: "Cross the Critical Edge",
     prompt:
       "Sweep Pull Strength across the Critical Edge by visiting both Gentle Sync and Overlapping Pulls.",
-    hint: "Explore Gentle Sync first, then raise Pull Strength past the Critical Edge until crimson overlap blooms.",
+    hint: "Visit Gentle Sync (smooth non-folding pull) first, then raise Pull Strength past the Critical Edge into Overlapping Pulls until crimson overlap blooms.",
   },
   {
     id: "shatter-bridge",
     title: "Shatter the Central Bridge",
     prompt:
       "Push Pull Strength past the central bridge breaking point and probe the split or torn center.",
-    hint: "Switch to Fractured Bridge (or raise Pull Strength further) and probe the middle band.",
+    hint: "Switch to Fractured Bridge (or raise Pull Strength further) and probe the middle 1:2 Bridge band.",
   },
 ] as const;
 
@@ -113,13 +117,14 @@ function resolveDefaultStorage(): StorageLike | null {
 }
 
 function isLockedWhiteBand(probe: ProbeSample): boolean {
+  const k = Number.isFinite(probe.k) ? probe.k : 0;
+  const a2 = Number.isFinite(probe.a2) ? probe.a2 : 0;
   return (
     Number.isFinite(probe.lyapunov) &&
     probe.lyapunov <= CHAOS_STRETCH_THRESHOLD &&
     Number.isFinite(probe.period) &&
     Math.round(probe.period) > 0 &&
-    Number.isFinite(probe.k) &&
-    probe.k >= 0.05
+    (k >= 0.05 || Math.abs(a2) >= 0.05)
   );
 }
 
@@ -182,10 +187,38 @@ export class FieldGuide {
   }
 
   /**
+   * Synchronizes in-memory discovery state from storage (for cross-tab `storage` events).
+   * Mirrors authoritative storage state (including resets in another tab).
+   */
+  syncFromStorage(): FieldGuideState {
+    if (!this.storage) {
+      return this.getState();
+    }
+    const persisted = this.readPersisted();
+    this.completed.clear();
+    this.visitedGentleSync = false;
+    this.visitedOverlappingPulls = false;
+
+    if (persisted) {
+      for (const [id, timestamp] of Object.entries(persisted.completed)) {
+        if (VALID_GOAL_IDS.has(id) && typeof timestamp === "string") {
+          this.completed.set(id as FieldGuideGoalId, timestamp);
+        }
+      }
+      this.visitedGentleSync = persisted.visitedGentleSync;
+      this.visitedOverlappingPulls = persisted.visitedOverlappingPulls;
+    }
+    return this.getState();
+  }
+
+  /**
    * Deterministically evaluates all 5 discovery goals against the live probe snapshot.
    * Always executes immediately even when the simulation is paused.
    */
   evaluate(snapshot: FieldGuideSnapshot): FieldGuideState {
+    // Union any progress already written by sibling tabs before evaluating.
+    this.mergeFromStorage();
+
     const { probe } = snapshot;
     const zoom = Number.isFinite(snapshot.zoom) ? snapshot.zoom : 1;
     const newlyCompleted: FieldGuideGoalId[] = [];
@@ -207,9 +240,12 @@ export class FieldGuide {
       ? Math.round(probe.windingDen)
       : 0;
     const k = Number.isFinite(probe.k) ? probe.k : 0;
+    const a2 = Number.isFinite(probe.a2) ? probe.a2 : 0;
     const omega = Number.isFinite(probe.omega) ? probe.omega : -1;
     const locked = isLockedWhiteBand(probe);
     const torn = isCrimsonTurbulence(probe);
+    const hasFold = Boolean(probe.hasFold);
+    const analyticalMinSlope = computeMinSlope(k, a2);
 
     // 1. calm-bridge: Probe the Half-Beat Bridge (locked 1:2 sync)
     if (
@@ -228,12 +264,15 @@ export class FieldGuide {
       torn &&
       Math.abs(k - this.previousProbe.k) <= 0.15;
 
-    if ((probe.nearCliff && k >= 0.05) || steppedIntoTurbulence) {
+    if (
+      (probe.nearCliff && (k >= 0.05 || Math.abs(a2) >= 0.05)) ||
+      steppedIntoTurbulence
+    ) {
       unlock("cliff-edge");
     }
 
     // 3. hidden-island: Zoom >= 3x and probe calm/split island inside crimson storm (windingDen >= 3)
-    const inCrimsonStormUniverse = probe.hasFold || k > 1.05;
+    const inCrimsonStormUniverse = hasFold || analyticalMinSlope < -0.05;
     if (
       zoom >= 3 &&
       inCrimsonStormUniverse &&
@@ -243,12 +282,20 @@ export class FieldGuide {
       unlock("hidden-island");
     }
 
-    // 4. critical-crossing: Visit both Gentle Sync (K < 0.95) and Overlapping Pulls (K > 1.15)
-    if (k >= 0 && k < 0.95 && !this.visitedGentleSync) {
+    // 4. critical-crossing: Require BOTH a non-zero smooth/subcritical regime
+    //    (!hasFold && (k >= 0.1 || |a2| >= 0.05) && minSlope > 0.05) AND a folded/overlapping regime!
+    //    Jumping from Reference Tapestry (K=1.30) to Free Coasting (K=0, a2=0) does NOT qualify.
+    const isNonZeroSmoothSubcritical =
+      !hasFold &&
+      (k >= 0.1 || Math.abs(a2) >= 0.05) &&
+      analyticalMinSlope > 0.05;
+    const isFoldedOverlap = hasFold && analyticalMinSlope < -0.05;
+
+    if (isNonZeroSmoothSubcritical && !this.visitedGentleSync) {
       this.visitedGentleSync = true;
       dirty = true;
     }
-    if (k > 1.15 && !this.visitedOverlappingPulls) {
+    if (isFoldedOverlap && !this.visitedOverlappingPulls) {
       this.visitedOverlappingPulls = true;
       dirty = true;
     }
@@ -291,38 +338,72 @@ export class FieldGuide {
     return this.getState();
   }
 
-  private load(): void {
-    if (!this.storage) return;
+  private readPersisted(): PersistedFieldGuide | null {
+    if (!this.storage) return null;
     try {
       const raw = this.storage.getItem(FIELD_GUIDE_STORAGE_KEY);
-      if (!raw) return;
+      if (!raw) return null;
       const parsed: unknown = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object") return;
+      if (!parsed || typeof parsed !== "object") return null;
       const data = parsed as Partial<PersistedFieldGuide>;
-
+      const completed: Partial<Record<FieldGuideGoalId, string>> = {};
       if (data.completed && typeof data.completed === "object") {
         for (const [id, timestamp] of Object.entries(data.completed)) {
           if (VALID_GOAL_IDS.has(id) && typeof timestamp === "string") {
-            this.completed.set(id as FieldGuideGoalId, timestamp);
+            completed[id as FieldGuideGoalId] = timestamp;
           }
         }
       }
-      if (typeof data.visitedGentleSync === "boolean") {
-        this.visitedGentleSync = data.visitedGentleSync;
-      }
-      if (typeof data.visitedOverlappingPulls === "boolean") {
-        this.visitedOverlappingPulls = data.visitedOverlappingPulls;
-      }
+      return {
+        version: 1,
+        completed,
+        visitedGentleSync: data.visitedGentleSync === true,
+        visitedOverlappingPulls: data.visitedOverlappingPulls === true,
+      };
     } catch {
-      // Corrupted persisted data falls back cleanly to fresh progress.
+      return null;
+    }
+  }
+
+  private mergeFromStorage(): void {
+    const persisted = this.readPersisted();
+    if (!persisted) return;
+    for (const [id, timestamp] of Object.entries(persisted.completed)) {
+      const goalId = id as FieldGuideGoalId;
+      if (typeof timestamp === "string" && !this.completed.has(goalId)) {
+        this.completed.set(goalId, timestamp);
+      }
+    }
+    if (persisted.visitedGentleSync) {
+      this.visitedGentleSync = true;
+    }
+    if (persisted.visitedOverlappingPulls) {
+      this.visitedOverlappingPulls = true;
+    }
+  }
+
+  private load(): void {
+    const persisted = this.readPersisted();
+    if (!persisted) {
       this.completed.clear();
       this.visitedGentleSync = false;
       this.visitedOverlappingPulls = false;
+      return;
     }
+    for (const [id, timestamp] of Object.entries(persisted.completed)) {
+      if (typeof timestamp === "string") {
+        this.completed.set(id as FieldGuideGoalId, timestamp);
+      }
+    }
+    this.visitedGentleSync = persisted.visitedGentleSync;
+    this.visitedOverlappingPulls = persisted.visitedOverlappingPulls;
   }
 
   private save(): void {
     if (!this.storage) return;
+    // Always re-read and union sibling tab completions right before writing back.
+    this.mergeFromStorage();
+
     const completedRecord: Partial<Record<FieldGuideGoalId, string>> = {};
     for (const [id, timestamp] of this.completed.entries()) {
       completedRecord[id] = timestamp;

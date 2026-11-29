@@ -100,7 +100,7 @@
             id="btn-math-lens"
             class="utility-btn"
             aria-pressed="false"
-            aria-label="Toggle Calc 2 and 3 Math Lens equations"
+            aria-label="Math Lens — toggle Calc 2 and 3 equations"
             title="Reveal underlying equations and derivative slopes (M)"
           >
             Math Lens
@@ -111,7 +111,7 @@
             class="utility-btn"
             aria-pressed="false"
             aria-controls="drawer-field-guide"
-            aria-label="Open Field Guide discoveries"
+            aria-label="Field Guide — open discovery goals"
             title="Open interactive discovery goals (G)"
           >
             <span>Field Guide</span>
@@ -123,7 +123,7 @@
             class="utility-btn"
             aria-pressed="false"
             aria-controls="drawer-field-notes"
-            aria-label="Open Team Field Notes and saved moments"
+            aria-label="Field Notes — open Team Field Notes and saved moments"
             title="Open Team Field Notes and bookmarks (N)"
           >
             <span>Field Notes</span>
@@ -143,23 +143,7 @@
 
       <main class="main-stage">
         <section class="tapestry-column" aria-label="Tapestry exploration viewport">
-          <div
-            id="tapestry-stage"
-            class="tapestry-stage"
-            role="region"
-            aria-label="Interactive Phase-Lock Tapestry viewport"
-          >
-            <canvas
-              id="gpu-canvas"
-              class="stage-canvas stage-canvas-gpu"
-              aria-label="Phase-Lock Tapestry rendered image"
-            ></canvas>
-            <canvas
-              id="overlay-canvas"
-              class="stage-canvas stage-canvas-overlay"
-              aria-label="Phase-Lock Tapestry interactive probe hairline and landmarks"
-            ></canvas>
-
+          <div class="tapestry-viewport-shell">
             <div class="stage-hud-top">
               <div
                 id="live-status-pill"
@@ -181,7 +165,7 @@
                   id="btn-crop-mode"
                   class="hud-btn"
                   aria-pressed="false"
-                  aria-label="Switch between Reference Crop and Full Cycle span"
+                  aria-label="Full Cycle — switch to full cycle span"
                   title="Toggle Reference Crop vs Full Cycle span"
                 >
                   Full Cycle
@@ -191,8 +175,8 @@
                   id="btn-compare-ref"
                   class="hud-btn"
                   aria-pressed="false"
-                  aria-label="Toggle split comparison against original reference tapestry"
-                  title="Overlay a draggable comparison curtain with the reference image"
+                  aria-label="Compare Ref — toggle split comparison against original reference tapestry"
+                  title="Preview split comparison against the reference image; turning off restores your previous view"
                 >
                   Compare Ref
                 </button>
@@ -200,7 +184,7 @@
                   type="button"
                   id="btn-reset-view"
                   class="hud-btn"
-                  aria-label="Reset View zoom and pan"
+                  aria-label="Reset View — reset zoom and pan"
                   title="Reset zoom and pan back to 1.0× (R)"
                 >
                   Reset View
@@ -209,7 +193,7 @@
                   type="button"
                   id="btn-reset-universe"
                   class="hud-btn"
-                  aria-label="Reset Universe to current preset defaults"
+                  aria-label="Reset Universe — restore current preset defaults"
                   title="Reset Pull Strength, Pulse Tilt, view, and probe to preset defaults"
                 >
                   Reset Universe
@@ -218,7 +202,7 @@
                   type="button"
                   id="btn-quick-bookmark"
                   class="hud-btn hud-btn-accent"
-                  aria-label="Bookmark current moment to Team Field Notes"
+                  aria-label="Bookmark — save current moment to Team Field Notes"
                   title="Save this moment to Team Field Notes"
                 >
                   Bookmark
@@ -227,7 +211,7 @@
                   type="button"
                   id="btn-quick-copy-link"
                   class="hud-btn"
-                  aria-label="Copy shareable link for current view"
+                  aria-label="Copy Link — copy shareable link for current view"
                   title="Copy URL hash link restoring this exact state"
                 >
                   Copy Link
@@ -236,34 +220,53 @@
             </div>
 
             <div
-              id="compare-bar"
-              class="compare-bar"
-              data-gesture-ignore="true"
-              hidden
+              id="tapestry-stage"
+              class="tapestry-stage"
+              role="region"
+              tabindex="0"
+              aria-label="Interactive Phase-Lock Tapestry viewport — use Left and Right arrow keys to step natural pace, plus and minus to zoom"
             >
-              <label for="compare-split-input" class="compare-label">
-                Compare Curtain
-              </label>
-              <input
-                id="compare-split-input"
-                class="compare-slider"
-                type="range"
-                min="0.05"
-                max="0.95"
-                step="0.01"
-                value="0.5"
-                aria-label="Adjust reference comparison split position"
-              />
-              <span id="compare-split-readout" class="compare-readout">50%</span>
-            </div>
+              <canvas
+                id="gpu-canvas"
+                class="stage-canvas stage-canvas-gpu"
+                aria-label="Phase-Lock Tapestry rendered image"
+              ></canvas>
+              <canvas
+                id="overlay-canvas"
+                class="stage-canvas stage-canvas-overlay"
+                aria-label="Phase-Lock Tapestry interactive probe hairline and landmarks"
+              ></canvas>
 
-            <div
-              id="toast-banner"
-              class="toast-banner"
-              role="status"
-              aria-live="polite"
-              hidden
-            ></div>
+              <div
+                id="compare-bar"
+                class="compare-bar"
+                data-gesture-ignore="true"
+                hidden
+              >
+                <label for="compare-split-input" class="compare-label">
+                  Compare Curtain
+                </label>
+                <input
+                  id="compare-split-input"
+                  class="compare-slider"
+                  type="range"
+                  min="0.05"
+                  max="0.95"
+                  step="0.01"
+                  value="0.5"
+                  aria-label="Compare Curtain — adjust reference comparison split position"
+                />
+                <span id="compare-split-readout" class="compare-readout">50%</span>
+              </div>
+
+              <div
+                id="toast-banner"
+                class="toast-banner"
+                role="status"
+                aria-live="polite"
+                hidden
+              ></div>
+            </div>
           </div>
 
           <section class="control-dock" aria-label="Direct universe controls">
@@ -290,12 +293,13 @@
                   value="1.3"
                   aria-label="Pull Strength — how strongly the external pulse tugs the cycle"
                 />
-                <div class="slider-scale" aria-hidden="true">
-                  <span>Free</span>
-                  <span>Gentle</span>
-                  <span>Critical</span>
-                  <span>Overlap</span>
-                  <span>Deep Fold</span>
+                <div class="slider-scale slider-scale-proportional" aria-hidden="true">
+                  <span class="scale-mark scale-mark-start" style="left: 0%">Free</span>
+                  <span class="scale-mark" style="left: 20.3%">Gentle</span>
+                  <span class="scale-mark" style="left: 31.25%">Critical</span>
+                  <span class="scale-mark" style="left: 40.6%">Overlap</span>
+                  <span class="scale-mark" style="left: 75%">Storm</span>
+                  <span class="scale-mark scale-mark-end" style="left: 100%">Max</span>
                 </div>
               </div>
 
@@ -340,7 +344,8 @@
                   type="button"
                   class="landmark-chip"
                   data-landmark-id="calm-home-lock"
-                  aria-label="Jump to Calm Lock waypoint"
+                  aria-pressed="false"
+                  aria-label="Calm Lock — jump to waypoint"
                 >
                   Calm Lock
                 </button>
@@ -348,15 +353,26 @@
                   type="button"
                   class="landmark-chip"
                   data-landmark-id="the-cliff-edge"
-                  aria-label="Jump to Cliff Edge waypoint"
+                  aria-pressed="false"
+                  aria-label="Cliff Edge — jump to waypoint"
                 >
                   Cliff Edge
                 </button>
                 <button
                   type="button"
                   class="landmark-chip"
+                  data-landmark-id="crimson-fold"
+                  aria-pressed="false"
+                  aria-label="Crimson Fold — jump to waypoint"
+                >
+                  Crimson Fold
+                </button>
+                <button
+                  type="button"
+                  class="landmark-chip"
                   data-landmark-id="quarter-turn-spark-island"
-                  aria-label="Jump to 1:4 Island waypoint"
+                  aria-pressed="false"
+                  aria-label="1:4 Island — jump to waypoint"
                 >
                   1:4 Island
                 </button>
@@ -364,7 +380,8 @@
                   type="button"
                   class="landmark-chip"
                   data-landmark-id="split-beat-eyes"
-                  aria-label="Jump to 1:3 Eyes waypoint"
+                  aria-pressed="false"
+                  aria-label="1:3 Eyes — jump to waypoint"
                 >
                   1:3 Eyes
                 </button>
@@ -372,7 +389,8 @@
                   type="button"
                   class="landmark-chip"
                   data-landmark-id="half-beat-bridge"
-                  aria-label="Jump to 1:2 Bridge waypoint"
+                  aria-pressed="false"
+                  aria-label="1:2 Bridge — jump to waypoint"
                 >
                   1:2 Bridge
                 </button>
@@ -383,7 +401,7 @@
                 id="btn-pin-mode"
                 class="pin-mode-btn"
                 aria-pressed="true"
-                aria-label="Toggle locked probe pin versus live hover preview"
+                aria-label="Pin Locked — switch to live hover preview"
                 title="Click tapestry to pin; unlock to preview live while hovering"
               >
                 Pin Locked
@@ -455,11 +473,23 @@
               <h3 class="card-title">2D Universe Atlas</h3>
               <span class="card-hint">Drag golden line to move across all universes</span>
             </div>
+            <div class="atlas-legend" aria-label="Atlas color key">
+              <span class="legend-item">
+                <span class="legend-swatch legend-swatch-ivory" aria-hidden="true"></span>
+                Ivory: Locked
+              </span>
+              <span class="legend-sep" aria-hidden="true">·</span>
+              <span class="legend-item">
+                <span class="legend-swatch legend-swatch-crimson" aria-hidden="true"></span>
+                Crimson: Overlap
+              </span>
+            </div>
             <div class="atlas-canvas-wrap">
               <canvas
                 id="atlas-canvas"
                 class="panel-canvas atlas-canvas"
-                aria-label="2D Universe Atlas — drag the golden line to sweep across pull strengths and natural paces"
+                tabindex="0"
+                aria-label="2D Universe Atlas — drag golden line or use Left and Right arrows for natural pace and Up and Down arrows for pull strength"
               ></canvas>
             </div>
           </section>
@@ -473,7 +503,7 @@
                   id="btn-play-pause"
                   class="mini-btn"
                   aria-pressed="false"
-                  aria-label="Pause live beat probes"
+                  aria-label="Pause — pause live beat probes"
                   title="Play or pause twin walker kicks (Space)"
                 >
                   Pause
@@ -482,7 +512,7 @@
                   type="button"
                   id="btn-step-beat"
                   class="mini-btn"
-                  aria-label="Step twin walkers forward by one kick"
+                  aria-label="Step — advance twin walkers forward by one kick"
                   title="Advance live beat probes by one kick"
                 >
                   Step
@@ -491,7 +521,7 @@
                   type="button"
                   id="btn-nudge-twin"
                   class="mini-btn"
-                  aria-label="Nudge twin walkers apart from a fresh start"
+                  aria-label="Nudge Twin — restart twin walkers apart from a fresh start"
                   title="Restart twin walkers close together to watch sync or spread"
                 >
                   Nudge Twin
@@ -526,7 +556,7 @@
       id="drawer-field-guide"
       class="slide-drawer"
       role="dialog"
-      aria-modal="false"
+      aria-modal="true"
       aria-labelledby="field-guide-title"
       hidden
     >
@@ -539,7 +569,7 @@
           type="button"
           id="btn-close-guide"
           class="drawer-close-btn"
-          aria-label="Close Field Guide drawer"
+          aria-label="Close — close Field Guide drawer"
           title="Close (Escape)"
         >
           Close
@@ -557,7 +587,7 @@
           type="button"
           id="btn-reset-guide"
           class="danger-ghost-btn"
-          aria-label="Reset Field Guide discovery progress"
+          aria-label="Reset Guide — clear Field Guide discovery progress"
         >
           Reset Guide
         </button>
@@ -568,7 +598,7 @@
       id="drawer-field-notes"
       class="slide-drawer"
       role="dialog"
-      aria-modal="false"
+      aria-modal="true"
       aria-labelledby="field-notes-title"
       hidden
     >
@@ -581,7 +611,7 @@
           type="button"
           id="btn-close-notes"
           class="drawer-close-btn"
-          aria-label="Close Team Field Notes drawer"
+          aria-label="Close — close Team Field Notes drawer"
           title="Close (Escape)"
         >
           Close
@@ -603,7 +633,7 @@
             type="submit"
             id="btn-save-moment"
             class="primary-btn"
-            aria-label="Save current moment to Team Field Notes"
+            aria-label="Save Current Moment — add observation to Team Field Notes"
           >
             Save Current Moment
           </button>
@@ -611,7 +641,7 @@
             type="button"
             id="btn-drawer-copy-link"
             class="secondary-btn"
-            aria-label="Copy shareable link to current moment"
+            aria-label="Copy Share Link — copy shareable URL to current moment"
           >
             Copy Share Link
           </button>
@@ -619,7 +649,7 @@
             type="button"
             id="btn-export-json"
             class="secondary-btn"
-            aria-label="Export saved Team Field Notes as JSON"
+            aria-label="Export JSON — download saved Team Field Notes as JSON"
           >
             Export JSON
           </button>

@@ -271,4 +271,107 @@ describe("CircleWasmBridge (real compiled circle_wasm.wasm)", () => {
     expect(temp.isDisposed).toBe(true);
     expect(() => temp.getTapestryBuffers()).toThrow(/disposed/i);
   });
+
+  it("keeps probeColumn() and getTwinSnapshot() arrays intact after subsequent WASM memory growth", async () => {
+    // Fresh instance starts with minimal linear memory; large tapestry+atlas allocations force memory.grow.
+    const fresh = await CircleWasmBridge.fromBytes(wasmBytes);
+    try {
+      const initialProbe = fresh.probeColumn(0.5, 1.3, 0.0);
+      const initialTwin = fresh.resetTwin(0.242, 1.3, 0.0, 1e-4);
+      const steppedTwin = fresh.stepTwin(24);
+
+      expect(initialProbe.returnCurve.length).toBe(768);
+      expect(initialProbe.orbitPoints.length).toBe(128);
+      expect(steppedTwin.cobweb.length).toBeGreaterThan(0);
+      expect(steppedTwin.cobwebB.length).toBeGreaterThan(0);
+
+      const expectedCurveHead = Array.from(initialProbe.returnCurve.slice(0, 12));
+      const expectedOrbitHead = Array.from(initialProbe.orbitPoints.slice(0, 12));
+      const expectedCobwebHead = Array.from(steppedTwin.cobweb.slice(0, 12));
+      const expectedCobwebBHead = Array.from(steppedTwin.cobwebB.slice(0, 12));
+
+      // Allocate a huge tapestry and a large atlas to force multiple WASM memory.grow() events.
+      fresh.beginTapestry({
+        k: 1.3,
+        a2: 0.0,
+        omMin: 0.08781,
+        omMax: 0.94264,
+        thMin: 0.0,
+        thMax: 1.0,
+        width: 1200,
+        height: 600,
+        nTrans: 100,
+        nPlot: 100,
+      });
+      fresh.stepTapestry(8);
+      fresh.beginAtlas({ a2: 0.0, width: 320, height: 240, kMin: 0.0, kMax: 3.2 });
+      fresh.stepAtlas(8);
+
+      // Also probe & step at a totally different point to verify earlier snapshots are truly owned copies.
+      fresh.probeColumn(0.242, 1.3, 0.0);
+      fresh.stepTwin(16);
+
+      // Previously captured probe & twin arrays must remain non-detached, exact length, finite, and unchanged.
+      expect(initialProbe.returnCurve.length).toBe(768);
+      expect(initialProbe.returnCurve.byteLength).toBe(768 * 4);
+      expect(initialProbe.orbitPoints.length).toBe(128);
+      expect(initialProbe.orbitPoints.byteLength).toBe(128 * 4);
+      for (let i = 0; i < initialProbe.returnCurve.length; i++) {
+        expect(Number.isFinite(initialProbe.returnCurve[i])).toBe(true);
+      }
+      for (let i = 0; i < initialProbe.orbitPoints.length; i++) {
+        expect(Number.isFinite(initialProbe.orbitPoints[i])).toBe(true);
+      }
+      expect(Array.from(initialProbe.returnCurve.slice(0, 12))).toEqual(expectedCurveHead);
+      expect(Array.from(initialProbe.orbitPoints.slice(0, 12))).toEqual(expectedOrbitHead);
+
+      expect(initialTwin.kickCount).toBe(0);
+      expect(steppedTwin.cobweb.length).toBeGreaterThan(0);
+      expect(steppedTwin.cobwebB.length).toBeGreaterThan(0);
+      expect(Array.from(steppedTwin.cobweb.slice(0, 12))).toEqual(expectedCobwebHead);
+      expect(Array.from(steppedTwin.cobwebB.slice(0, 12))).toEqual(expectedCobwebBHead);
+    } finally {
+      fresh.dispose();
+    }
+  });
+
+  it("confirms tuned Wave 3 landmarks, golden-mean critical edge, and tilted slope physics via live WASM", () => {
+    // 1:4 Island tuned cleanly inside the 1/4 pocket (NOT on a cliff edge)
+    const island = bridge.probeColumn(0.312, 1.3, 0.0);
+    expect(island.nearCliff).toBe(false);
+    expect(island.windingNum).toBe(1);
+    expect(island.windingDen).toBe(4);
+    expect(island.period).toBe(8);
+    expect(island.lyapunov).toBeLessThan(-0.05);
+    expect(island.hasFold).toBe(true);
+
+    // Crimson Fold tuned cleanly inside chaotic overlap (NOT on a cliff edge)
+    const crimson = bridge.probeColumn(0.242, 1.3, 0.0);
+    expect(crimson.nearCliff).toBe(false);
+    expect(crimson.lyapunov).toBeGreaterThan(0.05);
+    expect(crimson.period).toBe(0);
+
+    // The Critical Edge at true golden mean (3 - sqrt(5))/2 has |lyap| <= 0.005 and period === 0
+    const goldenOmega = (3 - Math.sqrt(5)) / 2;
+    const critical = bridge.probeColumn(goldenOmega, 1.0, 0.0);
+    expect(critical.period).toBe(0);
+    expect(Math.abs(critical.lyapunov)).toBeLessThanOrEqual(0.005);
+    expect(critical.hasFold).toBe(false);
+    expect(critical.minSlope).toBeCloseTo(0, 5);
+
+    // Tilted smooth vs folded physics
+    const tiltedSmooth = bridge.probeColumn(0.5, 1.2, -0.25);
+    expect(tiltedSmooth.minSlope).toBeCloseTo(0.14, 4);
+    expect(tiltedSmooth.hasFold).toBe(false);
+
+    const tiltedFolded = bridge.probeColumn(0.5, 0.8, 0.45);
+    expect(tiltedFolded.minSlope).toBeCloseTo(-0.7, 4);
+    expect(tiltedFolded.hasFold).toBe(true);
+
+    const zeroPullTilted = bridge.probeColumn(0.5, 0.0, 0.45);
+    expect(zeroPullTilted.minSlope).toBeCloseTo(0.1, 4);
+    expect(zeroPullTilted.hasFold).toBe(false);
+    expect(zeroPullTilted.lyapunov).toBeLessThan(-1.0);
+    expect(zeroPullTilted.period).toBe(2);
+  });
 });

@@ -32,10 +32,17 @@ export class UniverseAtlasPanel {
   private kMin = 0.0;
   private kMax = 3.2;
   private lastMathLens = false;
+  private lastCurrentOmega = 0.5;
+  private lastCurrentK = 1.3;
   private plotRect: PlotRect = { x: 24, y: 10, w: 120, h: 100 };
 
   private isDraggingBar = false;
   private lastPick: { omega: number; k: number } | null = null;
+  private dragRect: { left: number; top: number; width: number; height: number } | null = null;
+  private dragPlotRect: PlotRect | null = null;
+  private dragCssW = 0;
+  private dragCssH = 0;
+  private dragLockedOmega: number | null = null;
 
   private offCanvas: HTMLCanvasElement | null = null;
   private offCtx: CanvasRenderingContext2D | null = null;
@@ -53,20 +60,63 @@ export class UniverseAtlasPanel {
 
     // Single-pointer mode (omit onPinchPan so 2nd touch never disrupts picking/dragging).
     this.gesture = new SurfaceGestureController(canvas, {
-      onStart: (clientX, clientY) => {
-        const pt = this.clientToCoords(clientX, clientY);
+      onStart: (clientX, clientY, panMode) => {
+        // Freeze canvas bounds at drag start so mid-drag reflows above the Atlas can NEVER reverse K!
+        const rect = this.canvas.getBoundingClientRect();
+        this.dragRect = {
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height,
+        };
+        this.dragCssW = this.cssW > 0 ? this.cssW : Math.max(1, rect.width || 340);
+        this.dragCssH = this.cssH > 0 ? this.cssH : Math.max(1, rect.height || 180);
+        this.dragPlotRect =
+          this.cssW > 0 && this.cssH > 0
+            ? { ...this.plotRect }
+            : this.computePlotRect(this.dragCssW, this.dragCssH, this.lastMathLens);
+
+        const local = this.clientToLocal(clientX, clientY);
+        const handle = this.getHandleGeometry(
+          this.dragPlotRect,
+          this.dragCssW,
+          this.lastCurrentK,
+        );
+        const hitHandle = Math.hypot(local.lx - handle.cx, local.ly - handle.cy) <= 28;
+
+        // Pressing within ~28px of the right-side ▲▼ handle (or holding Shift) locks Ω
+        // and sweeps ONLY K vertically without overwriting the pinned pace!
+        this.dragLockedOmega = hitHandle || panMode ? this.lastCurrentOmega : null;
+
+        const raw = this.localToCoords(local.lx, local.ly, this.dragPlotRect);
+        const omega = this.dragLockedOmega !== null ? this.dragLockedOmega : raw.omega;
+        const k =
+          hitHandle && Math.abs(local.ly - handle.ySlice) <= 14
+            ? this.lastCurrentK
+            : raw.k;
+
+        const pt = { omega, k };
         this.lastPick = pt;
         this.isDraggingBar = true;
         this.onPick(pt.omega, pt.k, true);
       },
       onDrag: (info) => {
-        const pt = this.clientToCoords(info.clientX, info.clientY);
+        const local = this.clientToLocal(info.clientX, info.clientY);
+        const plot = this.dragPlotRect ?? this.plotRect;
+        const raw = this.localToCoords(local.lx, local.ly, plot);
+        const pt = {
+          omega: this.dragLockedOmega !== null ? this.dragLockedOmega : raw.omega,
+          k: raw.k,
+        };
         this.lastPick = pt;
         this.isDraggingBar = true;
         this.onPick(pt.omega, pt.k, true);
       },
       onEnd: () => {
         this.isDraggingBar = false;
+        this.dragRect = null;
+        this.dragPlotRect = null;
+        this.dragLockedOmega = null;
         if (this.lastPick) {
           this.onPick(this.lastPick.omega, this.lastPick.k, false);
         }
@@ -186,6 +236,8 @@ export class UniverseAtlasPanel {
       0,
       1,
     );
+    this.lastCurrentK = clampedK;
+    this.lastCurrentOmega = clampedOm;
     const ySlice = kToY(clampedK);
     const xProbe = omToX(clampedOm);
 
@@ -296,15 +348,12 @@ export class UniverseAtlasPanel {
     ctx.strokeRect(plot.x + 0.5, plot.y + 0.5, plot.w - 1, plot.h - 1);
 
     // 8. Right drag handle with crisp vector ▲▼ chevrons on the Universe Slice Bar
-    const handleW = 14;
-    const handleH = 18;
-    const handleX = Math.min(w - handleW - 2, plot.x + plot.w - handleW * 0.55);
-    const handleCenterY = clamp(
-      ySlice,
-      plot.y + handleH * 0.5,
-      plot.y + plot.h - handleH * 0.5,
-    );
-    const handleY = handleCenterY - handleH * 0.5;
+    const handle = this.getHandleGeometry(plot, w, clampedK);
+    const handleW = handle.w;
+    const handleH = handle.h;
+    const handleX = handle.x;
+    const handleCenterY = handle.cy;
+    const handleY = handle.y;
 
     ctx.fillStyle = dragging ? "#2b2416" : "#191612";
     this.roundRect(ctx, handleX, handleY, handleW, handleH, 4.5);
@@ -395,11 +444,49 @@ export class UniverseAtlasPanel {
     this.gesture.destroy();
     this.isDraggingBar = false;
     this.lastPick = null;
+    this.dragRect = null;
+    this.dragPlotRect = null;
+    this.dragLockedOmega = null;
     this.offImageData = null;
     this.offCtx = null;
     this.offCanvas = null;
     this.offW = 0;
     this.offH = 0;
+  }
+
+  private getHandleGeometry(
+    plot: PlotRect,
+    w: number,
+    k: number,
+  ): {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    cx: number;
+    cy: number;
+    ySlice: number;
+  } {
+    const handleW = 14;
+    const handleH = 18;
+    const kSpan = Math.max(1e-6, this.kMax - this.kMin);
+    const clampedK = clamp(k, this.kMin, this.kMax);
+    const ySlice = plot.y + ((this.kMax - clampedK) / kSpan) * plot.h;
+    const handleX = Math.min(w - handleW - 2, plot.x + plot.w - handleW * 0.55);
+    const handleCenterY = clamp(
+      ySlice,
+      plot.y + handleH * 0.5,
+      plot.y + plot.h - handleH * 0.5,
+    );
+    return {
+      x: handleX,
+      y: handleCenterY - handleH * 0.5,
+      w: handleW,
+      h: handleH,
+      cx: handleX + handleW * 0.5,
+      cy: handleCenterY,
+      ySlice,
+    };
   }
 
   private computePlotRect(w: number, h: number, mathLens: boolean): PlotRect {
@@ -415,28 +502,29 @@ export class UniverseAtlasPanel {
     };
   }
 
-  private clientToCoords(
+  private clientToLocal(
     clientX: number,
     clientY: number,
-  ): { omega: number; k: number } {
-    const rect = this.canvas.getBoundingClientRect();
-    const scaleX = rect.width > 0 && this.cssW > 0 ? this.cssW / rect.width : 1;
-    const scaleY = rect.height > 0 && this.cssH > 0 ? this.cssH / rect.height : 1;
-    const lx = (clientX - rect.left) * scaleX;
-    const ly = (clientY - rect.top) * scaleY;
-    const plot =
-      this.cssW > 0 && this.cssH > 0
-        ? this.plotRect
-        : this.computePlotRect(
-            Math.max(1, rect.width || 340),
-            Math.max(1, rect.height || 180),
-            this.lastMathLens,
-          );
+  ): { lx: number; ly: number } {
+    const rect = this.dragRect ?? this.canvas.getBoundingClientRect();
+    const cssW = this.dragRect ? this.dragCssW : this.cssW;
+    const cssH = this.dragRect ? this.dragCssH : this.cssH;
+    const scaleX = rect.width > 0 && cssW > 0 ? cssW / rect.width : 1;
+    const scaleY = rect.height > 0 && cssH > 0 ? cssH / rect.height : 1;
+    return {
+      lx: (clientX - rect.left) * scaleX,
+      ly: (clientY - rect.top) * scaleY,
+    };
+  }
 
+  private localToCoords(
+    lx: number,
+    ly: number,
+    plot: PlotRect,
+  ): { omega: number; k: number } {
     const u = plot.w > 0 ? clamp((lx - plot.x) / plot.w, 0, 1) : 0.5;
     const v = plot.h > 0 ? clamp((ly - plot.y) / plot.h, 0, 1) : 0.5;
     const k = clamp(this.kMax - v * (this.kMax - this.kMin), this.kMin, this.kMax);
-
     return { omega: u, k };
   }
 

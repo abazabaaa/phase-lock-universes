@@ -21,6 +21,14 @@ function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
+function formatDeltaTheta(sep: number): string {
+  if (!Number.isFinite(sep) || sep <= 0) return "Δθ 0";
+  if (sep < 0.001) {
+    return `Δθ ${sep.toExponential(1)}`;
+  }
+  return `Δθ ${sep.toFixed(3)}`;
+}
+
 /** Clockwise angle with θ = 0 at 12 o'clock (-π/2). */
 function phaseToAngle(theta: number): number {
   return -Math.PI * 0.5 + wrapUnit(theta) * TWO_PI;
@@ -321,7 +329,10 @@ export class BeatClockPanel {
     const thA = wrapUnit(twin.thetaA);
     const thB = wrapUnit(twin.thetaB);
     const sep = Number.isFinite(twin.separation) ? twin.separation : 0;
-    const isSnapped = sep < SNAP_THRESHOLD;
+    const isNeutralCoasting =
+      Math.abs(probe.k) < 1e-4 && Math.abs(probe.a2) < 1e-4;
+    const isSnapped = !isNeutralCoasting && sep < SNAP_THRESHOLD;
+    const isVisuallyClose = sep < SNAP_THRESHOLD;
 
     const angA = phaseToAngle(thA);
     const angB = phaseToAngle(thB);
@@ -331,14 +342,16 @@ export class BeatClockPanel {
     const by = cy + Math.sin(angB) * radius;
 
     // Shortest angular separation arc when pulling apart
-    if (!isSnapped && radius > 18) {
+    if (!isVisuallyClose && radius > 18) {
       let delta = thB - thA;
       if (delta > 0.5) delta -= 1;
       if (delta < -0.5) delta += 1;
       const arcR = Math.max(10, radius - 6.5);
       ctx.beginPath();
       ctx.arc(cx, cy, arcR, angA, angA + delta * TWO_PI, delta < 0);
-      ctx.strokeStyle = "rgba(232, 100, 82, 0.52)";
+      ctx.strokeStyle = isNeutralCoasting
+        ? "rgba(111, 199, 214, 0.52)"
+        : "rgba(232, 100, 82, 0.52)";
       ctx.lineWidth = 2.0;
       ctx.stroke();
     }
@@ -349,7 +362,7 @@ export class BeatClockPanel {
     this.drawTrail(ctx, cx, cy, radius, trailB, thB, "238, 106, 86");
     this.drawTrail(ctx, cx, cy, radius, trailA, thA, "152, 232, 250");
 
-    if (isSnapped) {
+    if (isVisuallyClose) {
       // Shared pulsing sync aura + both beads visibly nested so neither hides the other
       ctx.beginPath();
       ctx.arc(ax, ay, 8.2 + 2.4 * pulse, 0, TWO_PI);
@@ -430,8 +443,25 @@ export class BeatClockPanel {
     this.roundRect(ctx, padX, barY, barW, barH, 2);
     ctx.fill();
 
-    const fillFrac = isSnapped ? 0.08 : clamp(sep / 0.5, 0.14, 1.0);
-    ctx.fillStyle = isSnapped ? "#98e5f7" : "#e86452";
+    const fillFrac = isNeutralCoasting
+      ? clamp(sep / 0.5, 0.14, 1.0)
+      : isSnapped
+        ? 0.08
+        : clamp(sep / 0.5, 0.14, 1.0);
+    const accentColor = isNeutralCoasting
+      ? "#6fc7d6"
+      : isSnapped
+        ? "#98e5f7"
+        : "#e86452";
+    const dotColor = isNeutralCoasting
+      ? "#6fc7d6"
+      : isSnapped
+        ? "#98e5f7"
+        : "#f06854";
+    const labelColor = isNeutralCoasting || isSnapped ? "#b6ecf7" : "#f68978";
+    const deltaColor = isNeutralCoasting || isSnapped ? "#c8f1fa" : "#ffaaa0";
+
+    ctx.fillStyle = accentColor;
     this.roundRect(ctx, padX, barY, Math.max(4, barW * fillFrac), barH, 2);
     ctx.fill();
 
@@ -439,33 +469,41 @@ export class BeatClockPanel {
     const dotX = padX + 3.5;
     ctx.beginPath();
     ctx.arc(dotX, statusY, 3, 0, TWO_PI);
-    ctx.fillStyle = isSnapped ? "#98e5f7" : "#f06854";
+    ctx.fillStyle = dotColor;
     ctx.fill();
 
-    const fullLabel = isSnapped ? "Snapped Together" : "Pulling Apart";
-    const shortLabel = isSnapped ? "Snapped" : "Apart";
+    const fullLabel = isNeutralCoasting
+      ? "Steady Spacing"
+      : isSnapped
+        ? "Snapped Together"
+        : "Pulling Apart";
+    const shortLabel = isNeutralCoasting
+      ? "Steady"
+      : isSnapped
+        ? "Snapped"
+        : "Apart";
 
     ctx.textBaseline = "middle";
     if (mathLens) {
-      const deltaText = `Δθ ${sep.toFixed(3)}`;
+      const deltaText = formatDeltaTheta(sep);
       ctx.font = `500 10px ${MONO_FONT}`;
       const deltaW = ctx.measureText(deltaText).width;
-      ctx.fillStyle = isSnapped ? "#c8f1fa" : "#ffaaa0";
+      ctx.fillStyle = deltaColor;
       ctx.textAlign = "right";
       ctx.fillText(deltaText, w - padX, statusY);
 
       ctx.font = `600 10.5px ${SANS_FONT}`;
-      const availLabelW = w - padX * 2 - deltaW - 16;
+      const availLabelW = w - padX * 2 - deltaW - 14;
       const chosen =
         ctx.measureText(fullLabel).width <= availLabelW
           ? fullLabel
           : shortLabel;
-      ctx.fillStyle = isSnapped ? "#b6ecf7" : "#f68978";
+      ctx.fillStyle = labelColor;
       ctx.textAlign = "left";
       ctx.fillText(chosen, dotX + 7, statusY);
     } else {
       ctx.font = `600 ${w < 170 ? 10.5 : 11}px ${SANS_FONT}`;
-      ctx.fillStyle = isSnapped ? "#b6ecf7" : "#f68978";
+      ctx.fillStyle = labelColor;
       ctx.textAlign = "left";
       ctx.fillText(fullLabel, dotX + 7, statusY);
     }

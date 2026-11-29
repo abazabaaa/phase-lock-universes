@@ -12,7 +12,15 @@ import {
   type TapestryOverlayOptions,
   type TapestryView,
 } from "../src/tapestryRenderer";
-import { CircleWasmBridge } from "../src/wasmBridge";
+import { BeatClockPanel } from "../src/panels/beatClockPanel";
+import { FoldingCurvePanel } from "../src/panels/foldingCurvePanel";
+import { UniverseAtlasPanel } from "../src/panels/universeAtlasPanel";
+import {
+  CircleWasmBridge,
+  type AtlasBuffers,
+  type ProbeTelemetry,
+  type TwinSnapshot,
+} from "../src/wasmBridge";
 
 type ListenerFn = (event: unknown) => void;
 
@@ -740,5 +748,327 @@ describe("TapestryRenderer coordinate mapping, landmark hit-testing, and progres
     expect(mathText).toContain("θ");
 
     renderer.destroy();
+  });
+
+  it("keeps cursor-anchor error strictly under 0.5 px across 50 consecutive zooms to 2000x", () => {
+    const gpuCanvas = makeMockCanvas(1000, 668);
+    const overlayCanvas = makeMockCanvas(1000, 668);
+    const renderer = new TapestryRenderer(gpuCanvas, overlayCanvas);
+    renderer.resize(1000, 668);
+
+    const cases: Array<{
+      name: string;
+      initialView: TapestryView;
+      baseOmSpan: number;
+      lx: number;
+      ly: number;
+    }> = [
+      {
+        name: "Full Cycle center pin (Ω = 0.5000)",
+        initialView: { omMin: 0, omMax: 1, thMin: 0, thMax: 1 },
+        baseOmSpan: 1.0,
+        lx: 500,
+        ly: 334,
+      },
+      {
+        name: "Full Cycle off-center point",
+        initialView: { omMin: 0, omMax: 1, thMin: 0, thMax: 1 },
+        baseOmSpan: 1.0,
+        lx: 317.4,
+        ly: 211.6,
+      },
+      {
+        name: "Reference Tapestry off-center point",
+        initialView: { omMin: 0.08781, omMax: 0.94264, thMin: 0, thMax: 1 },
+        baseOmSpan: 0.94264 - 0.08781,
+        lx: 789.2,
+        ly: 499.3,
+      },
+    ];
+
+    for (const tc of cases) {
+      let view: TapestryView = { ...tc.initialView };
+      const initialAnchor = renderer.screenToCoords(tc.lx, tc.ly, view);
+      const minOmSpan = tc.baseOmSpan / 2000;
+      const minThSpan = 1.0 / 2000;
+
+      for (let step = 0; step < 50; step++) {
+        view = renderer.zoomViewAround(
+          view,
+          tc.lx,
+          tc.ly,
+          0.84,
+          minOmSpan,
+          minThSpan,
+        );
+        const projected = renderer.coordsToScreen(
+          initialAnchor.omega,
+          initialAnchor.theta,
+          view,
+        );
+        expect(
+          Math.abs(projected.lx - tc.lx),
+          `${tc.name} step ${step + 1} X drift`,
+        ).toBeLessThan(0.5);
+        expect(
+          Math.abs(projected.ly - tc.ly),
+          `${tc.name} step ${step + 1} Y drift`,
+        ).toBeLessThan(0.5);
+      }
+
+      const finalZoomX = tc.baseOmSpan / (view.omMax - view.omMin);
+      const finalZoomY = 1.0 / (view.thMax - view.thMin);
+      expect(finalZoomX).toBeCloseTo(2000, 4);
+      expect(finalZoomY).toBeCloseTo(2000, 4);
+    }
+
+    renderer.destroy();
+  });
+
+  it("ignores refinement ticks safely after WASM disposal without throwing", async () => {
+    const wasmPath = resolve(process.cwd(), "public/wasm/circle_wasm.wasm");
+    const wasm = await CircleWasmBridge.fromBytes(readFileSync(wasmPath));
+
+    const gpuCanvas = makeMockCanvas(480, 240);
+    const overlayCanvas = makeMockCanvas(480, 240);
+    const renderer = new TapestryRenderer(gpuCanvas, overlayCanvas);
+    await renderer.init();
+    renderer.resize(480, 240);
+
+    const view: TapestryView = { omMin: 0.08781, omMax: 0.94264, thMin: 0, thMax: 1 };
+    renderer.scheduleRender(wasm, 1.3, 0, view, false);
+    expect(renderer.isRefining()).toBe(true);
+
+    wasm.dispose();
+    expect(() => renderer.tickRefinement(wasm)).not.toThrow();
+    expect(renderer.tickRefinement(wasm)).toBe(false);
+    expect(renderer.isRefining()).toBe(false);
+    expect(() => renderer.scheduleRender(wasm, 1.3, 0, view, true)).not.toThrow();
+
+    renderer.destroy();
+  });
+
+  it("verifies Jump Nearby target for Half-Beat Bridge (Ω = 0.41, K = 1.3) sits safely in chaos away from cliff", async () => {
+    const wasmPath = resolve(process.cwd(), "public/wasm/circle_wasm.wasm");
+    const wasm = await CircleWasmBridge.fromBytes(readFileSync(wasmPath));
+    const probe = wasm.probeColumn(0.41, 1.3, 0);
+    expect(probe.nearCliff).toBe(false);
+    expect(probe.lyapunov).toBeGreaterThan(0.002);
+    wasm.dispose();
+  });
+});
+
+function createSpyCanvas2dContext(drawnTexts: string[]): CanvasRenderingContext2D {
+  return {
+    save() {},
+    restore() {},
+    setTransform() {},
+    clearRect() {},
+    fillRect() {},
+    strokeRect() {},
+    beginPath() {},
+    closePath() {},
+    moveTo() {},
+    lineTo() {},
+    quadraticCurveTo() {},
+    arc() {},
+    rect() {},
+    clip() {},
+    fill() {},
+    stroke() {},
+    setLineDash() {},
+    translate() {},
+    rotate() {},
+    drawImage() {},
+    createRadialGradient() {
+      return { addColorStop() {} };
+    },
+    createLinearGradient() {
+      return { addColorStop() {} };
+    },
+    measureText(txt: string) {
+      return { width: txt.length * 5.2 };
+    },
+    fillText(txt: string) {
+      drawnTexts.push(txt);
+    },
+  } as unknown as CanvasRenderingContext2D;
+}
+
+describe("Wave 3 probe & atlas panel regressions", () => {
+  it("BeatClockPanel displays 'Steady Spacing' and exact scientific Δθ in neutral coasting", () => {
+    const drawnTexts: string[] = [];
+    const ctx = createSpyCanvas2dContext(drawnTexts);
+    const canvas = {
+      width: 220,
+      height: 220,
+      clientWidth: 220,
+      clientHeight: 220,
+      getContext: () => ctx,
+    } as unknown as HTMLCanvasElement;
+
+    const panel = new BeatClockPanel(canvas);
+    panel.resize(220, 220);
+
+    const neutralProbe: ProbeTelemetry = {
+      omega: 0.38,
+      k: 0,
+      a2: 0,
+      lyapunov: 0,
+      winding: 0.38,
+      windingNum: 0,
+      windingDen: 0,
+      period: 0,
+      minSlope: 1,
+      hasFold: false,
+      nearCliff: false,
+      bistable: false,
+      orbitPoints: new Float32Array([0.1, 0.48, 0.86]),
+      returnCurve: new Float32Array(0),
+    };
+    const twin: TwinSnapshot = {
+      thetaA: 0.25,
+      thetaB: 0.2501,
+      separation: 1e-4,
+      maxSeparation: 1e-4,
+      eps0: 1e-4,
+      kickCount: 24,
+      omega: 0.38,
+      k: 0,
+      cobweb: new Float32Array(0),
+      cobwebB: new Float32Array(0),
+    };
+
+    panel.render(neutralProbe, twin, false, 0.2);
+    const conceptual = drawnTexts.join(" | ");
+    expect(conceptual).toContain("Steady Spacing");
+    expect(conceptual).not.toContain("Snapped Together");
+
+    drawnTexts.length = 0;
+    panel.render(neutralProbe, twin, true, 0.2);
+    const mathText = drawnTexts.join(" | ");
+    expect(mathText).toContain("Δθ 1.0e-4");
+    expect(mathText).not.toContain("Δθ 0.000");
+  });
+
+  it("FoldingCurvePanel displays explicit title 'Folding Curve' and color key without jargon", () => {
+    const drawnTexts: string[] = [];
+    const ctx = createSpyCanvas2dContext(drawnTexts);
+    const canvas = {
+      width: 180,
+      height: 210,
+      clientWidth: 180,
+      clientHeight: 210,
+      getContext: () => ctx,
+    } as unknown as HTMLCanvasElement;
+
+    const panel = new FoldingCurvePanel(canvas);
+    panel.resize(180, 210);
+
+    const probe: ProbeTelemetry = {
+      omega: 0.5,
+      k: 1.3,
+      a2: 0,
+      lyapunov: -0.35,
+      winding: 0.5,
+      windingNum: 1,
+      windingDen: 2,
+      period: 2,
+      minSlope: -0.3,
+      hasFold: true,
+      nearCliff: false,
+      bistable: false,
+      orbitPoints: new Float32Array([0.25, 0.75]),
+      returnCurve: new Float32Array([0, 0.5, -0.3, 0.5, 0.0, 2.3, 1, 0.5, -0.3]),
+    };
+    const twin: TwinSnapshot = {
+      thetaA: 0.25,
+      thetaB: 0.2501,
+      separation: 1e-4,
+      maxSeparation: 1e-4,
+      eps0: 1e-4,
+      kickCount: 4,
+      omega: 0.5,
+      k: 1.3,
+      cobweb: new Float32Array(0),
+      cobwebB: new Float32Array(0),
+    };
+
+    panel.render(probe, twin, false);
+    const out = drawnTexts.join(" | ");
+    expect(out).toContain("Folding Curve");
+    expect(out).toContain("Ivory: Smooth");
+    expect(out).toContain("Crimson: Fold");
+    expect(out).toContain("Cyan: Trail");
+    expect(out).not.toMatch(/[Ωθλ]/);
+  });
+
+  it("UniverseAtlasPanel freezes dragRect against mid-drag reflow and preserves Ω on ▲▼ handle press", () => {
+    const { el } = createHarness();
+    const drawnTexts: string[] = [];
+    const ctx = createSpyCanvas2dContext(drawnTexts);
+
+    let currentTop = 858;
+    const atlasEl = Object.assign(el, {
+      width: 340,
+      height: 164,
+      clientWidth: 340,
+      clientHeight: 164,
+      getContext: () => ctx,
+      getBoundingClientRect: () => ({
+        left: 1000,
+        top: currentTop,
+        width: 340,
+        height: 164,
+      }),
+    }) as unknown as HTMLCanvasElement & MockElement;
+
+    const picks: Array<{ omega: number; k: number; dragging: boolean }> = [];
+    const panel = new UniverseAtlasPanel(atlasEl, (omega, k, dragging) => {
+      picks.push({ omega, k, dragging });
+    });
+    panel.resize(340, 164);
+
+    const dummyAtlas: AtlasBuffers = {
+      width: 0,
+      height: 0,
+      doneRows: 0,
+      rgba: new Uint8ClampedArray(0),
+      lyap: new Float32Array(0),
+      windingDen: new Int32Array(0),
+      period: new Int32Array(0),
+    };
+
+    // Render at Ω = 0.5000, K = 1.300 (plot: left=22, right=12 -> w=306; top=8, bottom=21 -> h=135)
+    panel.render(dummyAtlas, 0.5, 1.3, 0, 3.2, false, 0);
+
+    // 1) Press directly on the right-side ▲▼ handle at ySlice for K = 1.300
+    const ySlice = 8 + ((3.2 - 1.3) / 3.2) * 135;
+    const handleClientX = 1000 + 329;
+    const handleClientY = currentTop + ySlice;
+
+    el.dispatch("pointerdown", ptrEvent({ pointerId: 1, clientX: handleClientX, clientY: handleClientY }));
+    expect(picks).toHaveLength(1);
+    expect(picks[0]!.omega).toBeCloseTo(0.5, 6);
+    expect(picks[0]!.k).toBeCloseTo(1.3, 4);
+
+    // 2) Simulate 54 px upward layout reflow above the Atlas mid-drag (QA2 #2)!
+    currentTop = 804;
+    el.dispatch("pointermove", ptrEvent({ pointerId: 1, clientX: handleClientX, clientY: handleClientY - 4 }));
+    el.dispatch("pointermove", ptrEvent({ pointerId: 1, clientX: handleClientX, clientY: handleClientY - 8 }));
+
+    expect(picks).toHaveLength(3);
+    // Ω stays locked at 0.5000 throughout vertical handle drag!
+    expect(picks[1]!.omega).toBeCloseTo(0.5, 6);
+    expect(picks[2]!.omega).toBeCloseTo(0.5, 6);
+    // K MUST increase monotonically when dragging upward despite the 54px reflow!
+    expect(picks[1]!.k).toBeGreaterThan(picks[0]!.k);
+    expect(picks[2]!.k).toBeGreaterThan(picks[1]!.k);
+
+    el.dispatch("pointerup", ptrEvent({ pointerId: 1, clientX: handleClientX, clientY: handleClientY - 8 }));
+    expect(picks[3]!.dragging).toBe(false);
+    expect(picks[3]!.omega).toBeCloseTo(0.5, 6);
+
+    panel.destroy();
   });
 });

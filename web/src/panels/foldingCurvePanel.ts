@@ -78,11 +78,26 @@ export class FoldingCurvePanel {
     ctx.fillStyle = BG_COLOR;
     ctx.fillRect(0, 0, w, h);
 
-    // 2. Top status badge ("Folded — stretches & overlaps" vs "Smooth climb — no fold")
-    const topH = 24;
-    const padX = w < 175 ? 6 : 8;
-    const badgeY = 4;
-    const badgeH = 17;
+    // 2. Explicit visible header title ("Folding Curve") + non-colliding status badge
+    const padX = w < 175 ? 8 : 10;
+    const headerY = 11;
+    const headerFontSize = w < 175 ? 10.5 : 11.5;
+    ctx.font = `600 ${headerFontSize}px ${SANS_FONT}`;
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#ebe6de";
+    ctx.fillText("Folding Curve", padX, headerY);
+
+    if (mathLens && w >= 164) {
+      ctx.font = `500 9.5px ${MONO_FONT}`;
+      ctx.fillStyle = "#a9a196";
+      ctx.textAlign = "right";
+      ctx.fillText("f(θ)", w - padX, headerY + 0.5);
+    }
+
+    const badgeY = 20;
+    const badgeH = 16;
+    const topH = 38;
 
     const fullBadge = probe.hasFold
       ? "Folded — stretches & overlaps"
@@ -91,18 +106,18 @@ export class FoldingCurvePanel {
       ? "Folded — overlaps"
       : "Smooth — no fold";
 
-    ctx.font = `600 ${w < 175 ? 10 : 10.5}px ${SANS_FONT}`;
+    ctx.font = `600 ${w < 175 ? 9.5 : 10}px ${SANS_FONT}`;
     const maxTextW = Math.max(40, w - padX * 2 - 18);
     const badgeText =
       ctx.measureText(fullBadge).width <= maxTextW ? fullBadge : shortBadge;
     const textW = ctx.measureText(badgeText).width;
-    const pillW = Math.min(w - padX * 2, textW + 20);
+    const pillW = Math.min(w - padX * 2, textW + 19);
     const pillX = (w - pillW) * 0.5;
 
     ctx.fillStyle = probe.hasFold
       ? "rgba(232, 100, 82, 0.14)"
       : "rgba(156, 230, 246, 0.10)";
-    this.roundRect(ctx, pillX, badgeY, pillW, badgeH, 8.5);
+    this.roundRect(ctx, pillX, badgeY, pillW, badgeH, 8);
     ctx.fill();
     ctx.strokeStyle = probe.hasFold
       ? "rgba(232, 100, 82, 0.40)"
@@ -111,21 +126,27 @@ export class FoldingCurvePanel {
     ctx.stroke();
 
     ctx.beginPath();
-    ctx.arc(pillX + 8.5, badgeY + badgeH * 0.5, 2.7, 0, TWO_PI);
+    ctx.arc(pillX + 8, badgeY + badgeH * 0.5, 2.5, 0, TWO_PI);
     ctx.fillStyle = probe.hasFold ? "#f06854" : "#9ae4f5";
     ctx.fill();
 
     ctx.fillStyle = probe.hasFold ? "#ffa394" : "#d4f2fa";
     ctx.textBaseline = "middle";
     ctx.textAlign = "left";
-    ctx.fillText(badgeText, pillX + 14.5, badgeY + badgeH * 0.5 + 0.5);
+    ctx.fillText(badgeText, pillX + 14, badgeY + badgeH * 0.5 + 0.5);
 
-    // 3. Square return-map plot box centered cleanly in remaining area
+    // 3. Measure legend line layout and compute square return-map plot box
+    const singleLineKey = "Ivory: Smooth · Crimson: Fold · Cyan: Trail";
+    ctx.font = `500 9px ${SANS_FONT}`;
+    const keyFitsOneLine = ctx.measureText(singleLineKey).width <= w - 10;
+    const legendH = keyFitsOneLine ? 14 : 23;
+
     const leftMargin = mathLens ? 25 : 19;
     const rightMargin = 8;
-    const bottomMargin = mathLens ? 22 : 18;
+    const axisBottomH = mathLens ? 19 : 16;
+    const bottomMargin = axisBottomH + legendH;
     const availW = Math.max(36, w - leftMargin - rightMargin);
-    const availH = Math.max(36, h - topH - bottomMargin - 4);
+    const availH = Math.max(36, h - topH - bottomMargin - 3);
     const side = Math.min(availW, availH);
     const px = Math.round(leftMargin + (availW - side) * 0.5);
     const py = Math.round(topH + 2 + (availH - side) * 0.5);
@@ -298,7 +319,7 @@ export class FoldingCurvePanel {
 
     // Bottom horizontal axis caption
     const bottomLabel = mathLens ? "θₙ" : "Now";
-    ctx.fillText(bottomLabel, px + side * 0.5, py + side + (mathLens ? 12 : 10));
+    ctx.fillText(bottomLabel, px + side * 0.5, py + side + (mathLens ? 10 : 9));
 
     // Left vertical axis caption (rotated -90°)
     ctx.save();
@@ -314,9 +335,9 @@ export class FoldingCurvePanel {
       // Bottom numeric ticks: 0 and 1
       ctx.textBaseline = "top";
       ctx.textAlign = "left";
-      ctx.fillText("0", px, py + side + 3);
+      ctx.fillText("0", px, py + side + 2);
       ctx.textAlign = "right";
-      ctx.fillText("1", px + side, py + side + 3);
+      ctx.fillText("1", px + side, py + side + 2);
 
       // Left numeric ticks: 1 (top) and 0 (bottom)
       ctx.textAlign = "right";
@@ -324,6 +345,20 @@ export class FoldingCurvePanel {
       ctx.fillText("1", px - 3, py);
       ctx.textBaseline = "bottom";
       ctx.fillText("0", px - 3, py + side);
+    }
+
+    // 10. Concise bottom color key ("Ivory: Smooth · Crimson: Fold · Cyan: Trail")
+    ctx.font = `500 9px ${SANS_FONT}`;
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "center";
+    if (keyFitsOneLine) {
+      ctx.fillStyle = "#cfc8bd";
+      ctx.fillText(singleLineKey, w * 0.5, h - 7);
+    } else {
+      ctx.fillStyle = "#cfc8bd";
+      ctx.fillText("Ivory: Smooth · Crimson: Fold", w * 0.5, h - 16);
+      ctx.fillStyle = "#a9e5f5";
+      ctx.fillText("Cyan: Trail", w * 0.5, h - 6);
     }
 
     ctx.restore();

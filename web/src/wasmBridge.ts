@@ -452,6 +452,11 @@ export class CircleWasmBridge {
 
   // ---- Single-column live probe ----
 
+  /**
+   * Probes a single column `(omega, k, a2)` and returns an owned snapshot.
+   * `orbitPoints` and `returnCurve` are copied via `.slice()` so subsequent WASM
+   * `memory.grow` allocations (e.g. tapestry/atlas buffers) never detach them.
+   */
   probeColumn(omega: number, k: number, a2 = 0): ProbeTelemetry {
     const h = this.assertAlive();
     this.ex.probe_column(h, omega, k, a2);
@@ -478,8 +483,8 @@ export class CircleWasmBridge {
       hasFold: scalars[9]! >= 0.5,
       nearCliff: scalars[10]! >= 0.5,
       bistable: scalars[11]! >= 0.5,
-      orbitPoints: new Float32Array(mem, orbitPtr, orbitLen),
-      returnCurve: new Float32Array(mem, curvePtr, curveLen),
+      orbitPoints: new Float32Array(mem, orbitPtr, orbitLen).slice(),
+      returnCurve: new Float32Array(mem, curvePtr, curveLen).slice(),
     };
   }
 
@@ -497,6 +502,11 @@ export class CircleWasmBridge {
     return this.getTwinSnapshot();
   }
 
+  /**
+   * Reads the current twin-walker state as an owned snapshot.
+   * `cobweb` and `cobwebB` are copied via `.slice()` so subsequent WASM
+   * `memory.grow` allocations never detach stored snapshots.
+   */
   getTwinSnapshot(): TwinSnapshot {
     const h = this.assertAlive();
     const telPtr = this.ex.twin_telemetry_ptr(h) >>> 0;
@@ -517,8 +527,8 @@ export class CircleWasmBridge {
       kickCount: Math.round(tel[5]!),
       omega: tel[6]!,
       k: tel[7]!,
-      cobweb: new Float32Array(mem, cobwebPtr, cobwebLen),
-      cobwebB: new Float32Array(mem, cobwebBPtr, cobwebBLen),
+      cobweb: new Float32Array(mem, cobwebPtr, cobwebLen).slice(),
+      cobwebB: new Float32Array(mem, cobwebBPtr, cobwebBLen).slice(),
     };
   }
 }

@@ -507,6 +507,10 @@ export class TapestryRenderer {
     view: TapestryView,
     interactive: boolean,
   ): void {
+    if (this.destroyed || wasm.isDisposed) {
+      this.refining = false;
+      return;
+    }
     const jobKey = renderKey(k, a2, view);
     this.activeJobKey = jobKey;
 
@@ -582,7 +586,8 @@ export class TapestryRenderer {
    * and `false` when idle.
    */
   tickRefinement(wasm: CircleWasmBridge): boolean {
-    if (!this.refining) {
+    if (!this.refining || this.destroyed || wasm.isDisposed) {
+      this.refining = false;
       return false;
     }
 
@@ -612,6 +617,10 @@ export class TapestryRenderer {
     this.compareImage = img;
   }
 
+  getCssSize(): { width: number; height: number } {
+    return { width: this.cssW, height: this.cssH };
+  }
+
   screenToCoords(
     lx: number,
     ly: number,
@@ -634,6 +643,65 @@ export class TapestryRenderer {
           ? view.thMin
           : view.thMax - v * (view.thMax - view.thMin);
     return { omega, theta };
+  }
+
+  coordsToScreen(
+    omega: number,
+    theta: number,
+    view: TapestryView,
+  ): { lx: number; ly: number } {
+    return {
+      lx: this.omegaToX(omega, view),
+      ly: this.thetaToY(theta, view),
+    };
+  }
+
+  zoomViewAround(
+    view: TapestryView,
+    lx: number,
+    ly: number,
+    spanScale: number,
+    minOmSpan: number,
+    minThSpan: number,
+  ): TapestryView {
+    const w = Math.max(1, this.cssW);
+    const h = Math.max(1, this.cssH);
+    const fx = clamp(lx / w, 0, 1);
+    const fy = clamp(ly / h, 0, 1);
+    const anchor = this.screenToCoords(fx * w, fy * h, view);
+
+    const omSpan = Math.max(1e-12, view.omMax - view.omMin);
+    const thSpan = Math.max(1e-12, view.thMax - view.thMin);
+
+    const newOmSpan = clamp(omSpan * spanScale, Math.max(1e-12, minOmSpan), 1.0);
+    const newThSpan = clamp(thSpan * spanScale, Math.max(1e-12, minThSpan), 1.0);
+
+    let newOmMin = anchor.omega - fx * newOmSpan;
+    let newOmMax = newOmMin + newOmSpan;
+    if (newOmMin < 0) {
+      newOmMin = 0;
+      newOmMax = newOmSpan;
+    } else if (newOmMax > 1) {
+      newOmMax = 1;
+      newOmMin = 1 - newOmSpan;
+    }
+
+    let newThMax = anchor.theta + fy * newThSpan;
+    let newThMin = newThMax - newThSpan;
+    if (newThMin < 0) {
+      newThMin = 0;
+      newThMax = newThSpan;
+    } else if (newThMax > 1) {
+      newThMax = 1;
+      newThMin = 1 - newThSpan;
+    }
+
+    return {
+      omMin: clamp(newOmMin, 0, 1),
+      omMax: clamp(newOmMax, 0, 1),
+      thMin: clamp(newThMin, 0, 1),
+      thMax: clamp(newThMax, 0, 1),
+    };
   }
 
   private omegaToX(omega: number, view: TapestryView): number {
@@ -959,9 +1027,11 @@ export class TapestryRenderer {
     const w = this.cssW;
     const h = this.cssH;
     const dpr = this.dpr;
+    const scaleX = this.overlayCanvas.width > 0 ? this.overlayCanvas.width / w : dpr;
+    const scaleY = this.overlayCanvas.height > 0 ? this.overlayCanvas.height / h : dpr;
 
     ctx.save();
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
     // Resilient fallback if WebGPU context was lost permanently after binding gpuCanvas.

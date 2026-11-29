@@ -170,7 +170,9 @@ button {
   flex-wrap: wrap;
   align-items: center;
   gap: 7px;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .utility-btn {
@@ -265,6 +267,16 @@ button {
   min-height: 0;
 }
 
+.tapestry-viewport-shell {
+  position: relative;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 360px;
+  min-width: 0;
+  width: 100%;
+}
+
 .tapestry-stage {
   position: relative;
   flex: 1 1 auto;
@@ -279,6 +291,11 @@ button {
   user-select: none;
   -webkit-user-select: none;
   cursor: crosshair;
+}
+
+.tapestry-stage:focus-visible {
+  outline: 2px solid var(--accent-gold);
+  outline-offset: 2px;
 }
 
 .tapestry-stage.is-grabbing {
@@ -581,6 +598,48 @@ button {
   color: var(--ink-muted);
 }
 
+.slider-scale-proportional {
+  position: relative;
+  display: block;
+  height: 19px;
+  width: 100%;
+}
+
+.slider-scale-proportional .scale-mark {
+  position: absolute;
+  top: 4px;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  line-height: 1.2;
+}
+
+.slider-scale-proportional .scale-mark::before {
+  content: "";
+  position: absolute;
+  top: -4px;
+  left: 50%;
+  width: 1px;
+  height: 3px;
+  background: rgba(186, 179, 168, 0.42);
+}
+
+.slider-scale-proportional .scale-mark-start {
+  transform: translateX(0);
+}
+
+.slider-scale-proportional .scale-mark-start::before {
+  left: 1px;
+}
+
+.slider-scale-proportional .scale-mark-end {
+  transform: translateX(-100%);
+}
+
+.slider-scale-proportional .scale-mark-end::before {
+  left: auto;
+  right: 1px;
+}
+
 .dock-footer-row {
   display: flex;
   flex-wrap: wrap;
@@ -625,7 +684,8 @@ button {
   color: var(--accent-gold-ink);
 }
 
-.landmark-chip.is-active {
+.landmark-chip.is-active,
+.landmark-chip[aria-pressed="true"] {
   border-color: rgba(232, 184, 91, 0.8);
   background: var(--accent-gold-bg);
   color: var(--accent-gold-ink);
@@ -815,6 +875,45 @@ button {
   color: var(--ink-muted);
 }
 
+.atlas-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  line-height: 1.25;
+  color: var(--ink-secondary);
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.legend-swatch {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+
+.legend-swatch-ivory {
+  background: #ece8e2;
+  box-shadow: 0 0 0 1px rgba(235, 230, 222, 0.4);
+}
+
+.legend-swatch-crimson {
+  background: var(--accent-crimson);
+  box-shadow: 0 0 0 1px rgba(232, 100, 82, 0.45);
+}
+
+.legend-sep {
+  color: var(--ink-muted);
+}
+
 .atlas-canvas-wrap {
   position: relative;
   width: 100%;
@@ -836,6 +935,11 @@ button {
   user-select: none;
   -webkit-user-select: none;
   cursor: ns-resize;
+}
+
+.atlas-canvas:focus-visible {
+  outline: 2px solid var(--accent-gold);
+  outline-offset: -2px;
 }
 
 .atlas-canvas.is-grabbing {
@@ -880,8 +984,8 @@ button {
 .probe-canvas-wrap {
   position: relative;
   width: 100%;
-  aspect-ratio: 1 / 1.04;
-  min-height: 162px;
+  aspect-ratio: 1 / 1.18;
+  min-height: 200px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
   background: var(--bg-obsidian);
@@ -964,6 +1068,7 @@ button {
 .drawer-body {
   flex: 1 1 auto;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 14px 16px;
   display: flex;
   flex-direction: column;
@@ -1126,6 +1231,8 @@ button {
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
   background: var(--bg-card-alt);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .bookmark-top {
@@ -1133,6 +1240,7 @@ button {
   align-items: baseline;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
 
 .bookmark-title {
@@ -1140,6 +1248,8 @@ button {
   font-size: 13.5px;
   font-weight: 650;
   color: var(--ink-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .bookmark-time {
@@ -1152,6 +1262,8 @@ button {
   margin: 0;
   font-size: 12.5px;
   color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .bookmark-note {
@@ -1162,6 +1274,8 @@ button {
   border: 1px solid var(--border-subtle);
   font-size: 12.5px;
   color: var(--ink-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .bookmark-actions {
@@ -1181,6 +1295,16 @@ button {
 }
 
 /* ================= Responsive Breakpoints ================= */
+
+@media (min-width: 1025px) {
+  .concept-card {
+    min-height: 364px;
+  }
+
+  .concept-card.has-math-lens {
+    min-height: 676px;
+  }
+}
 
 @media (min-width: 1025px) and (min-height: 700px) {
   .app-shell {
@@ -1211,6 +1335,10 @@ button {
     gap: 12px;
   }
 
+  .tapestry-viewport-shell {
+    min-height: 0;
+  }
+
   .tapestry-stage {
     min-height: 300px;
     height: clamp(300px, 56vw, 480px);
@@ -1218,6 +1346,30 @@ button {
 
   .atlas-canvas-wrap {
     height: 184px;
+  }
+}
+
+@media (max-width: 900px) {
+  .tapestry-viewport-shell {
+    gap: 7px;
+  }
+
+  /* Flow quick-action toolbar cleanly ABOVE the canvas so waypoint pins are never obscured */
+  .stage-hud-top {
+    position: static;
+    inset: auto;
+    pointer-events: auto;
+    align-items: center;
+    gap: 6px 8px;
+  }
+
+  .stage-actions-right {
+    justify-content: flex-start;
+  }
+
+  .compare-bar {
+    top: 10px;
+    right: 10px;
   }
 }
 
@@ -1254,11 +1406,6 @@ button {
     gap: 12px;
   }
 
-  .stage-hud-top {
-    inset: 8px 8px auto 8px;
-    gap: 6px;
-  }
-
   .compare-bar {
     top: auto;
     bottom: 32px;
@@ -1277,7 +1424,39 @@ button {
   }
 
   .probe-canvas-wrap {
-    min-height: 150px;
+    min-height: 188px;
+  }
+}
+
+@media (max-width: 520px) {
+  .top-utilities {
+    flex: 1 1 100%;
+    gap: 5px;
+    justify-content: flex-start;
+    max-width: 100%;
+  }
+
+  .utility-btn {
+    padding: 4px 7px;
+    font-size: 11.5px;
+    gap: 4px;
+  }
+
+  .backend-badge {
+    padding: 3px 7px;
+    font-size: 11px;
+    max-width: 100%;
+  }
+
+  .slider-scale-proportional {
+    font-size: 10px;
+  }
+}
+
+@media (max-width: 430px) {
+  .slider-scale-proportional {
+    font-size: 9.5px;
+    letter-spacing: -0.02em;
   }
 }
 
@@ -1302,9 +1481,13 @@ button {
     gap: 10px;
   }
 
+  .tapestry-viewport-shell {
+    min-height: 0;
+  }
+
   .tapestry-stage {
-    min-height: 240px;
-    height: 62dvh;
+    min-height: 220px;
+    height: 60dvh;
   }
 
   .control-dock {

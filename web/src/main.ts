@@ -1,4 +1,5 @@
 import {
+  BOOKMARKS_STORAGE_KEY,
   DogfoodStore,
   decodeStateHash,
   encodeStateHash,
@@ -8,6 +9,7 @@ import {
   type SimUrlState,
 } from "./dogfoodStore";
 import {
+  FIELD_GUIDE_STORAGE_KEY,
   FieldGuide,
   type FieldGuideGoalId,
   type FieldGuideState,
@@ -62,19 +64,28 @@ const HD_DEBOUNCE_MS = 140;
 const ATLAS_DEBOUNCE_MS = 110;
 const HASH_SYNC_DEBOUNCE_MS = 180;
 
-const LANDMARK_SHORT_LABELS: Readonly<Record<string, string>> = {
-  "calm-home-lock": "Calm Lock",
-  "the-cliff-edge": "Cliff Edge",
-  "crimson-fold": "Crimson Fold",
-  "quarter-turn-spark-island": "1:4 Island",
-  "split-beat-eyes": "1:3 Eyes",
-  "half-beat-bridge": "1:2 Bridge",
-};
+const DOUBLE_CLICK_RESTORE_WINDOW_MS = 450;
+
+interface CompareSnapshot {
+  k: number;
+  a2: number;
+  view: TapestryView;
+  universeId: SimUniverseId;
+  cropMode: CropMode;
+}
+
+interface TapPinSnapshot {
+  omega: number;
+  wasLocked: boolean;
+  clientX: number;
+  clientY: number;
+  timestampMs: number;
+}
 
 const OVERLAY_LANDMARKS: readonly { id: string; label: string; omega: number }[] =
   TAPESTRY_LANDMARKS.map((lm) => ({
     id: lm.id,
-    label: LANDMARK_SHORT_LABELS[lm.id] ?? lm.name,
+    label: lm.shortLabel,
     omega: lm.omega,
   }));
 
@@ -181,6 +192,9 @@ function buildInitialState(hash: string): AppState {
     probeOmega: decoded?.probeOmega ?? base.probeOmega,
     cropMode: inferredCrop,
     mathLens: decoded?.mathLens ?? false,
+    compareSplit: decoded?.compareSplit ?? null,
+    paused: decoded?.paused ?? false,
+    pinLocked: decoded?.pinLocked ?? true,
   });
 
   return {
@@ -195,11 +209,14 @@ function buildInitialState(hash: string): AppState {
     },
     probeOmega: clean.probeOmega,
     hoverOmega: null,
-    isLockedPin: true,
+    isLockedPin: typeof clean.pinLocked === "boolean" ? clean.pinLocked : true,
     cropMode: clean.cropMode ?? inferredCrop,
     mathLens: Boolean(clean.mathLens),
-    compareSplit: null,
-    isPaused: false,
+    compareSplit:
+      typeof clean.compareSplit === "number"
+        ? clamp(clean.compareSplit, 0.05, 0.95)
+        : null,
+    isPaused: Boolean(clean.paused),
     activeDrawer: null,
   };
 }
@@ -233,12 +250,14 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
 
 async function boot(): Promise<void> {
   // Core DOM bindings
+  const appShell = requireEl<HTMLDivElement>("app-shell");
   const tapestryStage = requireEl<HTMLDivElement>("tapestry-stage");
   const gpuCanvas = requireEl<HTMLCanvasElement>("gpu-canvas");
   const overlayCanvas = requireEl<HTMLCanvasElement>("overlay-canvas");
   const atlasCanvas = requireEl<HTMLCanvasElement>("atlas-canvas");
   const beatClockCanvas = requireEl<HTMLCanvasElement>("beat-clock-canvas");
   const foldingCurveCanvas = requireEl<HTMLCanvasElement>("folding-curve-canvas");
+  const conceptCard = document.querySelector<HTMLElement>(".concept-card");
 
   const presetButtons = Array.from(
     document.querySelectorAll<HTMLButtonElement>(".preset-pill[data-preset-id]"),
@@ -400,9 +419,15 @@ async function boot(): Promise<void> {
   let atlasDebounceTimer: number | null = null;
   let hashDebounceTimer: number | null = null;
   let draggingCompareDivider = false;
+  let isDisposed = false;
+  let rafId: number | null = null;
+  let compareSnapshot: CompareSnapshot | null = null;
+  let lastPinBeforeTap: TapPinSnapshot | null = null;
+  let lastDrawerOpener: HTMLElement | null = null;
 
-  let stageCssW = Math.max(1, Math.round(tapestryStage.clientWidth));
-  let stageCssH = Math.max(1, Math.round(tapestryStage.clientHeight));
+  function isEngineReady(): boolean {
+    return !isDisposed && !wasm.isDisposed;
+  }
 
   function getBaseOmSpan(): number {
     return state.cropMode === "reference" ? REF_OM_SPAN : 1.0;
@@ -427,6 +452,9 @@ async function boot(): Promise<void> {
       probeOmega: state.probeOmega,
       cropMode: state.cropMode,
       mathLens: state.mathLens,
+      compareSplit: state.compareSplit,
+      paused: state.isPaused,
+      pinLocked: state.isLockedPin,
     });
   }
 
@@ -467,12 +495,14 @@ async function boot(): Promise<void> {
   }
 
   function scheduleInteractiveTapestryRender(): void {
+    if (!isEngineReady()) return;
     if (hdDebounceTimer !== null) {
       window.clearTimeout(hdDebounceTimer);
     }
     renderer.scheduleRender(wasm, state.k, state.a2, state.view, true);
     hdDebounceTimer = window.setTimeout(() => {
       hdDebounceTimer = null;
+      if (!isEngineReady()) return;
       renderer.scheduleRender(wasm, state.k, state.a2, state.view, false);
       updateLiveStatusPill();
     }, HD_DEBOUNCE_MS);
@@ -480,6 +510,7 @@ async function boot(): Promise<void> {
   }
 
   function scheduleSettledTapestryRender(): void {
+    if (!isEngineReady()) return;
     if (hdDebounceTimer !== null) {
       window.clearTimeout(hdDebounceTimer);
       hdDebounceTimer = null;
@@ -489,6 +520,7 @@ async function boot(): Promise<void> {
   }
 
   function startAtlasRender(immediate: boolean): void {
+    if (!isEngineReady()) return;
     if (Math.abs(state.a2 - renderedAtlasA2) < 1e-4 && atlasRemainingRows === 0) {
       return;
     }
@@ -497,6 +529,7 @@ async function boot(): Promise<void> {
       atlasDebounceTimer = null;
     }
     const launch = (): void => {
+      if (!isEngineReady()) return;
       renderedAtlasA2 = state.a2;
       wasm.beginAtlas({
         a2: state.a2,
@@ -526,7 +559,11 @@ async function boot(): Promise<void> {
     if (matchedPreset) {
       universeLabel = matchedPreset.name;
     } else {
-      const pullStage = describePullStage(state.k).label;
+      const pullStage = describePullStage(
+        state.k,
+        state.a2,
+        currentProbe.minSlope,
+      ).label;
       universeLabel =
         Math.abs(state.a2) >= 0.02 ? `${pullStage} (Tilted)` : pullStage;
     }
@@ -545,11 +582,15 @@ async function boot(): Promise<void> {
       btn.setAttribute("aria-pressed", isMatch ? "true" : "false");
     }
 
-    // Sliders & conceptual badges
+    // Sliders & conceptual badges (tilt-aware!)
     sliderPull.value = String(state.k);
     sliderTilt.value = String(state.a2);
 
-    const pullStage = describePullStage(state.k);
+    const pullStage = describePullStage(
+      state.k,
+      state.a2,
+      currentProbe.minSlope,
+    );
     pullStageBadge.textContent = pullStage.label;
     pullStageBadge.dataset.tone = pullStage.tone;
 
@@ -566,22 +607,29 @@ async function boot(): Promise<void> {
       tiltMathValue.textContent = `a₂ = ${signedA2}`;
     }
 
-    // Landmark dock visibility & active highlight
+    // Landmark dock visibility, active highlight & aria-pressed
     const showLandmarks = isNearReferenceUniverse(state.k, state.a2);
     landmarkDockRow.hidden = !showLandmarks;
-    if (showLandmarks) {
-      for (const chip of landmarkButtons) {
-        const lm = getTapestryLandmark(chip.dataset.landmarkId ?? "");
-        const active =
-          lm !== undefined && Math.abs(state.probeOmega - lm.omega) < 0.012;
-        chip.classList.toggle("is-active", active);
-      }
+    for (const chip of landmarkButtons) {
+      const lm = getTapestryLandmark(chip.dataset.landmarkId ?? "");
+      const active =
+        showLandmarks &&
+        lm !== undefined &&
+        Math.abs(state.probeOmega - lm.omega) < 0.012;
+      chip.classList.toggle("is-active", active);
+      chip.setAttribute("aria-pressed", active ? "true" : "false");
     }
 
-    // Crop mode toggle
+    // Crop mode toggle (accessible name starts with visible label)
     const isFull = state.cropMode === "full";
     btnCropMode.textContent = isFull ? "Ref Crop" : "Full Cycle";
     btnCropMode.setAttribute("aria-pressed", isFull ? "true" : "false");
+    btnCropMode.setAttribute(
+      "aria-label",
+      isFull
+        ? "Ref Crop — switch back to reference tapestry crop"
+        : "Full Cycle — switch to full cycle span",
+    );
 
     // Compare Ref toggle & bar
     const compareActive = state.compareSplit !== null;
@@ -595,17 +643,26 @@ async function boot(): Promise<void> {
     // Math Lens button & box
     btnMathLens.setAttribute("aria-pressed", state.mathLens ? "true" : "false");
     mathLensBox.hidden = !state.mathLens;
+    conceptCard?.classList.toggle("has-math-lens", state.mathLens);
 
-    // Pin mode button
+    // Pin mode button (accessible name starts with visible label)
     btnPinMode.setAttribute("aria-pressed", state.isLockedPin ? "true" : "false");
     btnPinMode.textContent = state.isLockedPin ? "Pin Locked" : "Hover Preview";
+    btnPinMode.setAttribute(
+      "aria-label",
+      state.isLockedPin
+        ? "Pin Locked — switch to live hover preview"
+        : "Hover Preview — lock probe pin",
+    );
 
-    // Play/Pause button
+    // Play/Pause button (accessible name starts with visible label)
     btnPlayPause.setAttribute("aria-pressed", state.isPaused ? "true" : "false");
     btnPlayPause.textContent = state.isPaused ? "Play" : "Pause";
     btnPlayPause.setAttribute(
       "aria-label",
-      state.isPaused ? "Play live beat probes" : "Pause live beat probes",
+      state.isPaused
+        ? "Play — resume live beat probes"
+        : "Pause — pause live beat probes",
     );
 
     // Drawer button states
@@ -628,6 +685,12 @@ async function boot(): Promise<void> {
       currentProbe.k,
       currentProbe.windingNum,
       currentProbe.windingDen,
+      {
+        a2: currentProbe.a2,
+        period: currentProbe.period,
+        lyapunov: currentProbe.lyapunov,
+        regimeId: desc.regimeId,
+      },
     );
 
     currentTone = desc.accentTone;
@@ -641,6 +704,7 @@ async function boot(): Promise<void> {
     conceptPaceNote.textContent = pace.paceNote;
 
     mathLensBox.hidden = !state.mathLens;
+    conceptCard?.classList.toggle("has-math-lens", state.mathLens);
     if (state.mathLens) {
       const sheet = describeMathLens(currentProbe);
       mathEquation.textContent = sheet.equation;
@@ -696,7 +760,7 @@ async function boot(): Promise<void> {
       jumpBtn.type = "button";
       jumpBtn.className = "secondary-btn";
       jumpBtn.textContent = "Jump Nearby";
-      jumpBtn.setAttribute("aria-label", `Jump nearby for ${item.title}`);
+      jumpBtn.setAttribute("aria-label", `Jump Nearby — ${item.title}`);
       jumpBtn.addEventListener("click", () => {
         jumpNearbyForGoal(item.id);
       });
@@ -739,7 +803,7 @@ async function boot(): Promise<void> {
       return;
     }
 
-    for (const bm of items) {
+    items.forEach((bm, index) => {
       const card = document.createElement("article");
       card.className = "bookmark-card";
 
@@ -772,11 +836,16 @@ async function boot(): Promise<void> {
       const actions = document.createElement("div");
       actions.className = "bookmark-actions";
 
+      const noteSnippet = bm.note.trim().slice(0, 40);
+      const labelDetail = noteSnippet
+        ? `#${index + 1}: ${bm.title} — ${noteSnippet}`
+        : `#${index + 1}: ${bm.title}`;
+
       const jumpBtn = document.createElement("button");
       jumpBtn.type = "button";
       jumpBtn.className = "secondary-btn";
       jumpBtn.textContent = "Jump";
-      jumpBtn.setAttribute("aria-label", `Jump to saved moment ${bm.title}`);
+      jumpBtn.setAttribute("aria-label", `Jump — saved moment ${labelDetail}`);
       jumpBtn.addEventListener("click", () => {
         restoreBookmark(bm);
       });
@@ -785,7 +854,7 @@ async function boot(): Promise<void> {
       delBtn.type = "button";
       delBtn.className = "danger-ghost-btn";
       delBtn.textContent = "Delete";
-      delBtn.setAttribute("aria-label", `Delete saved moment ${bm.title}`);
+      delBtn.setAttribute("aria-label", `Delete — saved moment ${labelDetail}`);
       delBtn.addEventListener("click", () => {
         dogfoodStore.remove(bm.id);
         renderBookmarksUI();
@@ -795,19 +864,62 @@ async function boot(): Promise<void> {
       actions.append(jumpBtn, delBtn);
       card.append(actions);
       bookmarksList.append(card);
-    }
+    });
   }
 
-  function setDrawer(next: "guide" | "notes" | null): void {
+  function getFocusableElements(container: HTMLElement): HTMLElement[] {
+    const selector =
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    return Array.from(container.querySelectorAll<HTMLElement>(selector)).filter(
+      (el) => !el.hidden && el.offsetParent !== null,
+    );
+  }
+
+  function setDrawer(
+    next: "guide" | "notes" | null,
+    restoreFocus = true,
+  ): void {
+    const prev = state.activeDrawer;
+    if (next !== null) {
+      if (prev === null) {
+        lastDrawerOpener = next === "guide" ? btnFieldGuide : btnFieldNotes;
+      }
+      if (next === "guide") {
+        renderFieldGuideUI(fieldGuide.syncFromStorage());
+      } else {
+        dogfoodStore.syncFromStorage();
+        renderBookmarksUI();
+      }
+    }
+
     state.activeDrawer = next;
     drawerGuide.hidden = next !== "guide";
+    drawerGuide.setAttribute("aria-modal", next === "guide" ? "true" : "false");
     drawerNotes.hidden = next !== "notes";
+    drawerNotes.setAttribute("aria-modal", next === "notes" ? "true" : "false");
     drawerBackdrop.hidden = next === null;
+
+    if (next !== null) {
+      appShell.setAttribute("aria-hidden", "true");
+      (appShell as HTMLElement & { inert?: boolean }).inert = true;
+    } else {
+      appShell.removeAttribute("aria-hidden");
+      (appShell as HTMLElement & { inert?: boolean }).inert = false;
+    }
+
     syncControlStates();
+
     if (next === "notes") {
       noteInput.focus();
     } else if (next === "guide") {
       btnCloseGuide.focus();
+    } else if (restoreFocus && prev !== null) {
+      const opener =
+        lastDrawerOpener ?? (prev === "guide" ? btnFieldGuide : btnFieldNotes);
+      lastDrawerOpener = null;
+      opener.focus();
+    } else if (next === null) {
+      lastDrawerOpener = null;
     }
   }
 
@@ -815,6 +927,7 @@ async function boot(): Promise<void> {
     resetTwinWalkers: boolean,
     evaluateGuide: boolean,
   ): void {
+    if (!isEngineReady()) return;
     currentProbe = wasm.probeColumn(state.probeOmega, state.k, state.a2);
     if (resetTwinWalkers) {
       currentTwin = wasm.resetTwin(state.probeOmega, state.k, state.a2, TWIN_EPS0);
@@ -830,6 +943,7 @@ async function boot(): Promise<void> {
   }
 
   function applyUniversePreset(preset: UniversePreset, evaluateGuide: boolean): void {
+    compareSnapshot = null;
     state.universeId = preset.id;
     state.k = preset.k;
     state.a2 = preset.a2;
@@ -854,6 +968,7 @@ async function boot(): Promise<void> {
     const lm = getTapestryLandmark(landmarkId);
     if (!lm) return;
 
+    compareSnapshot = null;
     state.k = lm.k;
     state.a2 = lm.a2;
     state.cropMode = "reference";
@@ -874,8 +989,10 @@ async function boot(): Promise<void> {
   }
 
   function jumpNearbyForGoal(goalId: FieldGuideGoalId): void {
-    setDrawer(null);
+    setDrawer(null, false);
+    compareSnapshot = null;
     state.compareSplit = null;
+    let lockPin = true;
 
     switch (goalId) {
       case "calm-bridge": {
@@ -883,8 +1000,9 @@ async function boot(): Promise<void> {
         state.a2 = 0;
         state.cropMode = "reference";
         state.view = { omMin: 0.32, omMax: 0.68, thMin: 0, thMax: 1 };
-        state.probeOmega = 0.42;
-        showToast("Framed near the central bridge — click the bright twin arches!");
+        // 0.41 sits cleanly inside the crimson overlap away from the bridge cliff edge
+        state.probeOmega = 0.41;
+        showToast("Framed near 1:2 Bridge — click the bright central twin arches!");
         break;
       }
       case "cliff-edge": {
@@ -893,7 +1011,11 @@ async function boot(): Promise<void> {
         state.cropMode = "reference";
         state.view = { omMin: 0.13, omMax: 0.28, thMin: 0, thMax: 1 };
         state.probeOmega = 0.195;
-        showToast("Framed near the Calm Lock edge — click right at the crimson drop-off!");
+        // Unlock pin to Hover Preview so gliding across the cliff edge works immediately!
+        lockPin = false;
+        showToast(
+          "Hover Preview active near Cliff Edge — glide slowly across the ivory drop-off!",
+        );
         break;
       }
       case "hidden-island": {
@@ -902,13 +1024,17 @@ async function boot(): Promise<void> {
         state.cropMode = "reference";
         state.view = { omMin: 0.26, omMax: 0.42, thMin: 0, thMax: 1 };
         state.probeOmega = 0.326;
-        showToast("Zoomed past 5× — click an ivory thread inside the 1:4 or 1:3 island!");
+        showToast(
+          "Zoomed past 5× — click an ivory thread inside 1:4 Island or 1:3 Eyes!",
+        );
         break;
       }
       case "critical-crossing": {
         const gentle = getUniversePreset("gentle")!;
         applyUniversePreset(gentle, true);
-        showToast("Started in Gentle Sync — drag Pull Strength past the Critical Edge!");
+        showToast(
+          "Started in Gentle Sync — drag Pull Strength past Critical into overlap!",
+        );
         return;
       }
       case "shatter-bridge": {
@@ -922,7 +1048,7 @@ async function boot(): Promise<void> {
       }
     }
 
-    state.isLockedPin = true;
+    state.isLockedPin = lockPin;
     refreshProbeAndUI(true, true);
     startAtlasRender(true);
     scheduleSettledTapestryRender();
@@ -931,6 +1057,7 @@ async function boot(): Promise<void> {
 
   function restoreBookmark(bm: DogfoodBookmark): void {
     const clean = sanitizeSimUrlState(bm.state);
+    compareSnapshot = null;
     state.k = clean.k;
     state.a2 = clean.a2;
     state.view = {
@@ -944,10 +1071,14 @@ async function boot(): Promise<void> {
     if (typeof clean.mathLens === "boolean") {
       state.mathLens = clean.mathLens;
     }
-    state.isLockedPin = true;
-    state.compareSplit = null;
+    state.isLockedPin = typeof clean.pinLocked === "boolean" ? clean.pinLocked : true;
+    state.compareSplit =
+      typeof clean.compareSplit === "number"
+        ? clamp(clean.compareSplit, 0.05, 0.95)
+        : null;
+    state.isPaused = Boolean(clean.paused);
 
-    setDrawer(null);
+    setDrawer(null, false);
     refreshProbeAndUI(true, true);
     startAtlasRender(true);
     scheduleSettledTapestryRender();
@@ -962,8 +1093,14 @@ async function boot(): Promise<void> {
       currentProbe.k,
       currentProbe.windingNum,
       currentProbe.windingDen,
+      {
+        a2: currentProbe.a2,
+        period: currentProbe.period,
+        lyapunov: currentProbe.lyapunov,
+        regimeId: desc.regimeId,
+      },
     );
-    const stage = describePullStage(state.k);
+    const stage = describePullStage(state.k, state.a2, currentProbe.minSlope);
     const title = `${pace.zoneName} · ${desc.badge}`;
     const conceptualSummary = `${stage.label} · ${pace.ratioText} · ${formatZoom(getZoomFactor())} — ${desc.headline}`;
 
@@ -1020,8 +1157,9 @@ async function boot(): Promise<void> {
   }
 
   function getPlotScalePerPixel(): { omPerPx: number; thPerPx: number } {
-    const w = Math.max(2, stageCssW);
-    const h = Math.max(2, stageCssH);
+    const size = renderer.getCssSize();
+    const w = Math.max(2, size.width);
+    const h = Math.max(2, size.height);
     const a = renderer.screenToCoords(w * 0.25, h * 0.25, state.view);
     const b = renderer.screenToCoords(w * 0.75, h * 0.75, state.view);
     const dOm = b.omega - a.omega;
@@ -1067,56 +1205,53 @@ async function boot(): Promise<void> {
     };
   }
 
-  function zoomAroundLocalPoint(lx: number, ly: number, spanScale: number): void {
-    const anchor = renderer.screenToCoords(lx, ly, state.view);
+  function ensureOmegaVisibleInView(omega: number): boolean {
     const omSpan = Math.max(1e-6, state.view.omMax - state.view.omMin);
-    const thSpan = Math.max(1e-6, state.view.thMax - state.view.thMin);
-
-    const fx = clamp((anchor.omega - state.view.omMin) / omSpan, 0, 1);
-    const fy = clamp((state.view.thMax - anchor.theta) / thSpan, 0, 1);
-
-    const minOmSpan = getBaseOmSpan() / MAX_ZOOM;
-    const minThSpan = 1.0 / MAX_ZOOM;
-
-    const newOmSpan = clamp(omSpan * spanScale, minOmSpan, 1.0);
-    const newThSpan = clamp(thSpan * spanScale, minThSpan, 1.0);
-
-    let newOmMin = anchor.omega - fx * newOmSpan;
-    let newOmMax = newOmMin + newOmSpan;
-    if (newOmMin < 0) {
-      newOmMin = 0;
-      newOmMax = newOmSpan;
-    } else if (newOmMax > 1) {
-      newOmMax = 1;
-      newOmMin = 1 - newOmSpan;
+    const margin = Math.min(omSpan * 0.04, 0.01);
+    if (omega >= state.view.omMin + margin && omega <= state.view.omMax - margin) {
+      return false;
     }
-
-    let newThMax = anchor.theta + fy * newThSpan;
-    let newThMin = newThMax - newThSpan;
-    if (newThMin < 0) {
-      newThMin = 0;
-      newThMax = newThSpan;
-    } else if (newThMax > 1) {
-      newThMax = 1;
-      newThMin = 1 - newThSpan;
+    let nextMin = omega - omSpan * 0.5;
+    let nextMax = nextMin + omSpan;
+    if (nextMin < 0) {
+      nextMin = 0;
+      nextMax = Math.min(1, omSpan);
+    } else if (nextMax > 1) {
+      nextMax = 1;
+      nextMin = Math.max(0, 1 - omSpan);
     }
-
     state.view = {
-      omMin: clamp(newOmMin, 0, 1),
-      omMax: clamp(newOmMax, 0, 1),
-      thMin: clamp(newThMin, 0, 1),
-      thMax: clamp(newThMax, 0, 1),
+      ...state.view,
+      omMin: clamp(nextMin, 0, 1),
+      omMax: clamp(nextMax, 0, 1),
     };
+    return true;
+  }
+
+  function zoomAroundLocalPoint(lx: number, ly: number, spanScale: number): void {
+    state.view = renderer.zoomViewAround(
+      state.view,
+      lx,
+      ly,
+      spanScale,
+      getBaseOmSpan() / MAX_ZOOM,
+      1.0 / MAX_ZOOM,
+    );
   }
 
   function clientToStageLocal(clientX: number, clientY: number): {
     lx: number;
     ly: number;
   } {
-    const rect = tapestryStage.getBoundingClientRect();
+    // Measure directly from overlayCanvas (excluding .tapestry-stage's 1px border!)
+    // and normalize into TapestryRenderer's exact CSS coordinate space so deep zoom has zero drift.
+    const rect = overlayCanvas.getBoundingClientRect();
+    const { width: cssW, height: cssH } = renderer.getCssSize();
+    const scaleX = rect.width > 0 ? cssW / rect.width : 1;
+    const scaleY = rect.height > 0 ? cssH / rect.height : 1;
     return {
-      lx: clientX - rect.left,
-      ly: clientY - rect.top,
+      lx: (clientX - rect.left) * scaleX,
+      ly: (clientY - rect.top) * scaleY,
     };
   }
 
@@ -1127,6 +1262,7 @@ async function boot(): Promise<void> {
       state.probeOmega = clamp(omega, 0, 1);
       state.k = clamp(Math.round(k * 200) / 200, ATLAS_K_MIN, ATLAS_K_MAX);
       state.isLockedPin = true;
+      ensureOmegaVisibleInView(state.probeOmega);
 
       refreshProbeAndUI(true, true);
       if (dragging) {
@@ -1150,7 +1286,7 @@ async function boot(): Promise<void> {
     onStart: (clientX) => {
       if (state.compareSplit !== null) {
         const { lx } = clientToStageLocal(clientX, 0);
-        const dividerX = state.compareSplit * stageCssW;
+        const dividerX = state.compareSplit * renderer.getCssSize().width;
         if (Math.abs(lx - dividerX) <= 18) {
           draggingCompareDivider = true;
           return;
@@ -1161,9 +1297,11 @@ async function boot(): Promise<void> {
     onDrag: (info: DragMoveInfo) => {
       if (draggingCompareDivider) {
         const { lx } = clientToStageLocal(info.clientX, info.clientY);
-        state.compareSplit = clamp(lx / Math.max(1, stageCssW), 0.05, 0.95);
+        const cssW = Math.max(1, renderer.getCssSize().width);
+        state.compareSplit = clamp(lx / cssW, 0.05, 0.95);
         syncControlStates();
         overlayDirty = true;
+        scheduleUrlHashSync();
         return;
       }
 
@@ -1200,10 +1338,31 @@ async function boot(): Promise<void> {
       if (overlayOpts.showLandmarks) {
         const hitId = renderer.hitTestLandmark(lx, ly, overlayOpts);
         if (hitId) {
+          lastPinBeforeTap = null;
           jumpToLandmark(hitId);
           return;
         }
       }
+
+      const now = performance.now();
+      const isSecondClickOfDoubleClick =
+        lastPinBeforeTap !== null &&
+        now - lastPinBeforeTap.timestampMs <= DOUBLE_CLICK_RESTORE_WINDOW_MS &&
+        Math.hypot(
+          clientX - lastPinBeforeTap.clientX,
+          clientY - lastPinBeforeTap.clientY,
+        ) <= 16;
+
+      if (!isSecondClickOfDoubleClick) {
+        lastPinBeforeTap = {
+          omega: state.probeOmega,
+          wasLocked: state.isLockedPin,
+          clientX,
+          clientY,
+          timestampMs: now,
+        };
+      }
+
       const coords = renderer.screenToCoords(lx, ly, state.view);
       state.probeOmega = clamp(coords.omega, 0, 1);
       state.isLockedPin = true;
@@ -1211,11 +1370,22 @@ async function boot(): Promise<void> {
       scheduleUrlHashSync();
     },
     onDoubleClick: () => {
+      const now = performance.now();
+      if (
+        lastPinBeforeTap !== null &&
+        now - lastPinBeforeTap.timestampMs <= DOUBLE_CLICK_RESTORE_WINDOW_MS
+      ) {
+        state.probeOmega = lastPinBeforeTap.omega;
+        state.isLockedPin = lastPinBeforeTap.wasLocked;
+        lastPinBeforeTap = null;
+        refreshProbeAndUI(true, false);
+      }
       resetView();
     },
     onEnd: () => {
       if (draggingCompareDivider) {
         draggingCompareDivider = false;
+        flushUrlHash();
         return;
       }
       scheduleSettledTapestryRender();
@@ -1243,7 +1413,7 @@ async function boot(): Promise<void> {
     const { lx, ly } = clientToStageLocal(ev.clientX, ev.clientY);
     const nearDivider =
       state.compareSplit !== null &&
-      Math.abs(lx - state.compareSplit * stageCssW) <= 16;
+      Math.abs(lx - state.compareSplit * renderer.getCssSize().width) <= 16;
     tapestryStage.classList.toggle("is-compare-hover", nearDivider);
 
     const overlayOpts = getOverlayOptions();
@@ -1268,6 +1438,65 @@ async function boot(): Promise<void> {
     state.hoverOmega = null;
     tapestryStage.classList.remove("is-landmark-hover", "is-compare-hover");
     overlayDirty = true;
+  });
+
+  // Keyboard direct navigation on Tapestry & 2D Universe Atlas canvases
+  tapestryStage.addEventListener("keydown", (ev: KeyboardEvent) => {
+    if (ev.metaKey || ev.ctrlKey || ev.altKey || state.activeDrawer !== null) return;
+    if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+      ev.preventDefault();
+      const step = ev.shiftKey ? 0.0005 : 0.005;
+      const dir = ev.key === "ArrowRight" ? 1 : -1;
+      state.probeOmega = clamp(state.probeOmega + dir * step, 0, 1);
+      state.isLockedPin = true;
+      const movedView = ensureOmegaVisibleInView(state.probeOmega);
+      refreshProbeAndUI(true, true);
+      if (movedView) {
+        scheduleSettledTapestryRender();
+      }
+      scheduleUrlHashSync();
+    } else if (ev.key === "+" || ev.key === "=" || ev.key === "-" || ev.key === "_") {
+      ev.preventDefault();
+      const zoomIn = ev.key === "+" || ev.key === "=";
+      const spanScale = zoomIn ? 0.75 : 1 / 0.75;
+      ensureOmegaVisibleInView(state.probeOmega);
+      const midTheta = 0.5 * (state.view.thMin + state.view.thMax);
+      const anchor = renderer.coordsToScreen(state.probeOmega, midTheta, state.view);
+      zoomAroundLocalPoint(anchor.lx, anchor.ly, spanScale);
+      overlayDirty = true;
+      evaluateFieldGuideProgress();
+      scheduleSettledTapestryRender();
+      scheduleUrlHashSync();
+    }
+  });
+
+  atlasCanvas.addEventListener("keydown", (ev: KeyboardEvent) => {
+    if (ev.metaKey || ev.ctrlKey || ev.altKey || state.activeDrawer !== null) return;
+    if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+      ev.preventDefault();
+      const step = ev.shiftKey ? 0.0005 : 0.005;
+      const dir = ev.key === "ArrowRight" ? 1 : -1;
+      state.probeOmega = clamp(state.probeOmega + dir * step, 0, 1);
+      state.isLockedPin = true;
+      const movedView = ensureOmegaVisibleInView(state.probeOmega);
+      refreshProbeAndUI(true, true);
+      if (movedView) {
+        scheduleSettledTapestryRender();
+      }
+      scheduleUrlHashSync();
+    } else if (ev.key === "ArrowUp" || ev.key === "ArrowDown") {
+      ev.preventDefault();
+      const step = ev.shiftKey ? 0.005 : 0.02;
+      const dir = ev.key === "ArrowUp" ? 1 : -1;
+      state.k = clamp(
+        Math.round((state.k + dir * step) * 200) / 200,
+        ATLAS_K_MIN,
+        ATLAS_K_MAX,
+      );
+      refreshProbeAndUI(true, true);
+      scheduleSettledTapestryRender();
+      scheduleUrlHashSync();
+    }
   });
 
   // Top bar & preset controls
@@ -1322,6 +1551,7 @@ async function boot(): Promise<void> {
     state.cropMode = state.cropMode === "reference" ? "full" : "reference";
     if (state.cropMode === "full") {
       state.compareSplit = null;
+      compareSnapshot = null;
     }
     resetView();
   });
@@ -1329,10 +1559,33 @@ async function boot(): Promise<void> {
   btnCompareRef.addEventListener("click", () => {
     if (state.compareSplit !== null) {
       state.compareSplit = null;
-      syncControlStates();
-      overlayDirty = true;
+      if (compareSnapshot !== null) {
+        const snap = compareSnapshot;
+        compareSnapshot = null;
+        state.k = snap.k;
+        state.a2 = snap.a2;
+        state.view = { ...snap.view };
+        state.universeId = snap.universeId;
+        state.cropMode = snap.cropMode;
+        refreshProbeAndUI(true, false);
+        startAtlasRender(true);
+        scheduleSettledTapestryRender();
+      } else {
+        syncControlStates();
+        overlayDirty = true;
+      }
+      flushUrlHash();
       return;
     }
+
+    // Snapshot active experiment so turning Compare Ref off restores it non-destructively!
+    compareSnapshot = {
+      k: state.k,
+      a2: state.a2,
+      view: { ...state.view },
+      universeId: state.universeId,
+      cropMode: state.cropMode,
+    };
 
     const needsRefAlign =
       Math.abs(state.k - REF_PRESET.k) > 0.002 ||
@@ -1369,7 +1622,12 @@ async function boot(): Promise<void> {
       state.compareSplit = clamp(v, 0.05, 0.95);
       compareSplitReadout.textContent = `${Math.round(state.compareSplit * 100)}%`;
       overlayDirty = true;
+      scheduleUrlHashSync();
     }
+  });
+
+  compareSplitInput.addEventListener("change", () => {
+    flushUrlHash();
   });
 
   btnResetView.addEventListener("click", () => {
@@ -1392,6 +1650,7 @@ async function boot(): Promise<void> {
     state.isLockedPin = !state.isLockedPin;
     syncControlStates();
     overlayDirty = true;
+    scheduleUrlHashSync();
   });
 
   // Direct Control Dock sliders
@@ -1429,14 +1688,17 @@ async function boot(): Promise<void> {
   btnPlayPause.addEventListener("click", () => {
     state.isPaused = !state.isPaused;
     syncControlStates();
+    scheduleUrlHashSync();
   });
 
   btnStepBeat.addEventListener("click", () => {
+    if (!isEngineReady()) return;
     currentTwin = wasm.stepTwin(1);
     probesDirty = true;
   });
 
   btnNudgeTwin.addEventListener("click", () => {
+    if (!isEngineReady()) return;
     currentTwin = wasm.resetTwin(state.probeOmega, state.k, state.a2, TWIN_EPS0);
     probesDirty = true;
   });
@@ -1468,7 +1730,9 @@ async function boot(): Promise<void> {
 
   // URL hash external navigation support
   window.addEventListener("hashchange", () => {
+    if (!isEngineReady()) return;
     const next = buildInitialState(window.location.hash);
+    compareSnapshot = null;
     state.universeId = next.universeId;
     state.k = next.k;
     state.a2 = next.a2;
@@ -1476,16 +1740,60 @@ async function boot(): Promise<void> {
     state.probeOmega = next.probeOmega;
     state.cropMode = next.cropMode;
     state.mathLens = next.mathLens;
-    state.isLockedPin = true;
-    state.compareSplit = null;
+    state.isLockedPin = next.isLockedPin;
+    state.compareSplit = next.compareSplit;
+    state.isPaused = next.isPaused;
 
     refreshProbeAndUI(true, false);
     startAtlasRender(true);
     scheduleSettledTapestryRender();
   });
 
-  // Keyboard shortcuts (ignored cleanly while typing in text inputs)
+  // Cross-tab persistence sync via browser storage events
+  const handleStorageSync = (ev: StorageEvent): void => {
+    if (isDisposed) return;
+    if (ev.key === null || ev.key === FIELD_GUIDE_STORAGE_KEY) {
+      const synced = fieldGuide.syncFromStorage();
+      renderFieldGuideUI(synced);
+    }
+    if (ev.key === null || ev.key === BOOKMARKS_STORAGE_KEY) {
+      dogfoodStore.syncFromStorage();
+      renderBookmarksUI();
+    }
+  };
+  window.addEventListener("storage", handleStorageSync);
+
+  // Keyboard shortcuts + modal drawer Tab/Shift+Tab focus trap
   window.addEventListener("keydown", (ev: KeyboardEvent) => {
+    if (state.activeDrawer !== null && ev.key === "Tab") {
+      const activeDrawerEl =
+        state.activeDrawer === "guide" ? drawerGuide : drawerNotes;
+      const focusables = getFocusableElements(activeDrawerEl);
+      if (focusables.length === 0) {
+        ev.preventDefault();
+        return;
+      }
+      const first = focusables[0]!;
+      const last = focusables[focusables.length - 1]!;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (!activeEl || !activeDrawerEl.contains(activeEl)) {
+        ev.preventDefault();
+        (ev.shiftKey ? last : first).focus();
+        return;
+      }
+      if (ev.shiftKey && activeEl === first) {
+        ev.preventDefault();
+        last.focus();
+        return;
+      }
+      if (!ev.shiftKey && activeEl === last) {
+        ev.preventDefault();
+        first.focus();
+        return;
+      }
+      return;
+    }
+
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
     const target = ev.target;
     const isTypingTarget =
@@ -1497,7 +1805,7 @@ async function boot(): Promise<void> {
     if (ev.key === "Escape") {
       if (state.activeDrawer !== null) {
         ev.preventDefault();
-        setDrawer(null);
+        setDrawer(null, true);
       }
       return;
     }
@@ -1509,6 +1817,7 @@ async function boot(): Promise<void> {
       ev.preventDefault();
       state.isPaused = !state.isPaused;
       syncControlStates();
+      scheduleUrlHashSync();
       return;
     }
 
@@ -1539,13 +1848,19 @@ async function boot(): Promise<void> {
   let lastStageH = 0;
 
   function syncCanvasSizes(triggerTapestryRender: boolean): void {
-    const sW = Math.max(1, Math.round(tapestryStage.clientWidth));
-    const sH = Math.max(1, Math.round(tapestryStage.clientHeight));
-    if (sW !== lastStageW || sH !== lastStageH) {
+    if (!isEngineReady()) return;
+    const stageRect = overlayCanvas.getBoundingClientRect();
+    const sW = Math.max(
+      1,
+      stageRect.width > 1 ? stageRect.width : tapestryStage.clientWidth,
+    );
+    const sH = Math.max(
+      1,
+      stageRect.height > 1 ? stageRect.height : tapestryStage.clientHeight,
+    );
+    if (Math.abs(sW - lastStageW) > 0.25 || Math.abs(sH - lastStageH) > 0.25) {
       lastStageW = sW;
       lastStageH = sH;
-      stageCssW = sW;
-      stageCssH = sH;
       renderer.resize(sW, sH);
       overlayDirty = true;
       if (triggerTapestryRender) {
@@ -1597,6 +1912,11 @@ async function boot(): Promise<void> {
   let beatAccumulatorSec = 0;
 
   function frame(nowMs: number): void {
+    if (!isEngineReady()) {
+      rafId = null;
+      return;
+    }
+
     const dtSec = clamp((nowMs - lastFrameMs) / 1000, 0, 0.1);
     lastFrameMs = nowMs;
 
@@ -1610,13 +1930,13 @@ async function boot(): Promise<void> {
     }
 
     // 2. Progressive 2D Atlas refinement
-    if (atlasRemainingRows > 0) {
+    if (atlasRemainingRows > 0 && isEngineReady()) {
       atlasRemainingRows = wasm.stepAtlas(ATLAS_ROWS_PER_FRAME);
       atlasDirty = true;
     }
 
     // 3. Live beat clock & twin-walker stepping when unpaused
-    if (!state.isPaused) {
+    if (!state.isPaused && isEngineReady()) {
       pulsePhase = (pulsePhase + dtSec * 0.45) % 1;
       beatAccumulatorSec += dtSec;
       let steps = 0;
@@ -1644,7 +1964,7 @@ async function boot(): Promise<void> {
       probesDirty = false;
     }
 
-    if (atlasDirty) {
+    if (atlasDirty && isEngineReady()) {
       const atlasBuffers = wasm.getAtlasBuffers();
       if (atlasBuffers.width > 0 && atlasBuffers.height > 0) {
         atlasPanel.render(
@@ -1660,16 +1980,43 @@ async function boot(): Promise<void> {
       atlasDirty = false;
     }
 
-    window.requestAnimationFrame(frame);
+    if (isEngineReady()) {
+      rafId = window.requestAnimationFrame(frame);
+    } else {
+      rafId = null;
+    }
   }
 
-  window.requestAnimationFrame(frame);
+  rafId = window.requestAnimationFrame(frame);
 
-  // Clean teardown on page unload
+  // Clean teardown on page unload — stop RAF & timers BEFORE disposing WASM so reload throws zero errors!
   window.addEventListener("beforeunload", () => {
+    isDisposed = true;
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    if (hdDebounceTimer !== null) {
+      window.clearTimeout(hdDebounceTimer);
+      hdDebounceTimer = null;
+    }
+    if (atlasDebounceTimer !== null) {
+      window.clearTimeout(atlasDebounceTimer);
+      atlasDebounceTimer = null;
+    }
+    if (hashDebounceTimer !== null) {
+      window.clearTimeout(hashDebounceTimer);
+      hashDebounceTimer = null;
+    }
+    if (toastTimer !== null) {
+      window.clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    window.removeEventListener("storage", handleStorageSync);
     resizeObserver.disconnect();
     stageGesture.destroy();
     atlasPanel.destroy();
+    renderer.destroy();
     wasm.dispose();
   });
 }
