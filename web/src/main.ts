@@ -400,7 +400,8 @@ async function boot(): Promise<void> {
     return;
   }
 
-  renderer.setWorkers(new TapestryWorkerPool(module));
+  const tapestryWorkers = new TapestryWorkerPool(module);
+  renderer.setWorkers(tapestryWorkers);
   const atlasWorker = new AtlasWorkerClient(module);
   const activeBackend = await backendReady;
   updateBackendBadge(activeBackend);
@@ -1439,7 +1440,8 @@ async function boot(): Promise<void> {
 
       panViewByPixels(info.dx, info.dy);
       overlayDirty = true;
-      scheduleInteractiveTapestryRender(true);
+      // Reproject immediately and let the latest exact view start before release.
+      scheduleInteractiveTapestryRender(!tapestryWorkers.isAvailable);
       scheduleUrlHashSync();
     },
     onPinchPan: (cdx, cdy, scale, cx, cy) => {
@@ -1452,7 +1454,7 @@ async function boot(): Promise<void> {
       overlayDirty = true;
       flushPendingProbe();
       evaluateFieldGuideProgress();
-      scheduleInteractiveTapestryRender(true);
+      scheduleInteractiveTapestryRender(!tapestryWorkers.isAvailable);
       scheduleUrlHashSync();
     },
     onWheel: (info: WheelGestureInfo) => {

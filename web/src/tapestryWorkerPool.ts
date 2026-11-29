@@ -67,9 +67,13 @@ export class TapestryWorkerPool {
     }
   }
 
+  get isAvailable(): boolean {
+    return this.slots.length > 0;
+  }
+
   /** Starts the latest render. Returns false when workers are unavailable. */
   render(params: TapestryParams, callbacks: RenderCallbacks): boolean {
-    if (this.slots.length === 0) return false;
+    if (!this.isAvailable) return false;
 
     const job: RenderJob = {
       id: ++this.nextId,
