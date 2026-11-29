@@ -954,9 +954,10 @@ export class TapestryRenderer {
           h: pillH,
         });
       } else {
-        // Fallback compact clickable pin dot so narrow 360px screens never overlap labels.
+        // Place compact fallback dot cleanly beneath occupied pill rows so it never paints over text.
         const dotSize = 14;
         const dotX = clamp(entry.anchorX - dotSize * 0.5, edgePad, w - dotSize - edgePad);
+        const dotY = allowSecondRow ? baseY + rowGap * 2 + 2 : baseY + rowGap + 2;
         items.push({
           id: entry.lm.id,
           label: entry.lm.label,
@@ -964,7 +965,7 @@ export class TapestryRenderer {
           anchorX: entry.anchorX,
           mode: "dot",
           x: dotX,
-          y: baseY + 4,
+          y: dotY,
           w: dotSize,
           h: dotSize,
         });

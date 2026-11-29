@@ -218,7 +218,7 @@ function describeTiltPhrase(a2: number): string {
     return "";
   }
   const direction = a2 > 0 ? "forward-leaning" : "backward-leaning";
-  return ` A ${direction} double-pulse tilt breaks left-right symmetry across the ring.`;
+  return ` A ${direction} double-pulse tilt reshapes each cycle's peaks and valleys across the ring.`;
 }
 
 function formatFixed(value: number, digits: number): string {
@@ -783,7 +783,7 @@ export function describeMathLens(sample: ProbeSample): MathLensSheet {
   const kLabel = `K = ${formatFixed(sample.k, 3)} (${kRegime})`;
 
   const a2Label = hasTilt
-    ? `a2 = ${formatSigned(sample.a2, 3)} (2nd-harmonic symmetry-breaking wave tilt)`
+    ? `a2 = ${formatSigned(sample.a2, 3)} (2nd-harmonic double-pulse wave shaping)`
     : `a2 = ${formatSigned(tilt, 3)} (symmetric pure sine pulse)`;
 
   let stretchRateLabel: string;

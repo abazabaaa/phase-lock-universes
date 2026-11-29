@@ -1,4 +1,5 @@
 import {
+  BOOKMARK_ITEM_PREFIX,
   BOOKMARKS_STORAGE_KEY,
   DogfoodStore,
   decodeStateHash,
@@ -1756,7 +1757,11 @@ async function boot(): Promise<void> {
       const synced = fieldGuide.syncFromStorage();
       renderFieldGuideUI(synced);
     }
-    if (ev.key === null || ev.key === BOOKMARKS_STORAGE_KEY) {
+    if (
+      ev.key === null ||
+      ev.key === BOOKMARKS_STORAGE_KEY ||
+      ev.key.startsWith(BOOKMARK_ITEM_PREFIX)
+    ) {
       dogfoodStore.syncFromStorage();
       renderBookmarksUI();
     }

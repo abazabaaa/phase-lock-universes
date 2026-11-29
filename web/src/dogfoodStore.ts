@@ -14,6 +14,7 @@ import {
 export type { StorageLike };
 
 export const BOOKMARKS_STORAGE_KEY = "phase-lock-universes:bookmarks:v1";
+export const BOOKMARK_ITEM_PREFIX = "phase-lock-universes:bookmark:v1:";
 
 /**
  * Exact simulation parameter & viewport bounds matching UI sliders and wheel zoom cap:
@@ -493,15 +494,11 @@ export class DogfoodStore {
   }
 
   /**
-   * Adds a new bookmark (stored newest-first) using a fresh storage read so sibling-tab
-   * additions are preserved and sibling-tab deletions are never resurrected.
+   * Adds a new bookmark (stored newest-first). Uses per-bookmark storage keys when
+   * `storage` supports enumeration (`window.localStorage`), eliminating shared-key
+   * read-modify-write races even on simultaneous same-millisecond multi-tab saves!
    */
   add(input: AddBookmarkInput): DogfoodBookmark {
-    const fresh = this.readFromStorage();
-    if (fresh !== null) {
-      this.bookmarks = fresh;
-    }
-
     const title = input.title.trim() || "Untitled Observation";
     const note = (input.note ?? "").trim();
     const conceptualSummary = input.conceptualSummary.trim();
@@ -515,25 +512,84 @@ export class DogfoodStore {
       conceptualSummary,
       state: sanitizeSimUrlState(input.state),
     };
-    this.bookmarks = [bookmark, ...this.bookmarks.filter((b) => b.id !== id)];
-    this.save();
-    return cloneBookmark(bookmark);
-  }
 
-  /**
-   * Removes a bookmark by id using a fresh storage read so sibling-tab notes are never clobbered.
-   * Returns `true` when an entry was deleted.
-   */
-  remove(id: string): boolean {
+    if (this.supportsPerItemKeys()) {
+      try {
+        this.storage!.setItem(
+          `${BOOKMARK_ITEM_PREFIX}${id}`,
+          JSON.stringify(bookmark),
+        );
+      } catch {
+        // Ignore storage quota errors gracefully.
+      }
+      const fresh = this.readFromStorage();
+      if (fresh !== null) {
+        this.bookmarks = fresh;
+      } else {
+        this.bookmarks = [bookmark, ...this.bookmarks.filter((b) => b.id !== id)];
+      }
+      return cloneBookmark(bookmark);
+    }
+
     const fresh = this.readFromStorage();
     if (fresh !== null) {
       this.bookmarks = fresh;
     }
+    this.bookmarks = [bookmark, ...this.bookmarks.filter((b) => b.id !== id)];
+    this.saveLegacy();
+    return cloneBookmark(bookmark);
+  }
 
+  /**
+   * Removes a bookmark by id without clobbering concurrent sibling-tab notes.
+   * Returns `true` when an entry was deleted.
+   */
+  remove(id: string): boolean {
+    if (this.supportsPerItemKeys()) {
+      const itemKey = `${BOOKMARK_ITEM_PREFIX}${id}`;
+      let removed = false;
+      try {
+        if (this.storage!.getItem(itemKey) !== null) {
+          this.storage!.removeItem(itemKey);
+          removed = true;
+        }
+      } catch {
+        // Ignore storage errors gracefully.
+      }
+      // Also prune from legacy single-key array if present
+      const legacy = this.readLegacyArray();
+      if (legacy.some((b) => b.id === id)) {
+        const nextLegacy = legacy.filter((b) => b.id !== id);
+        try {
+          if (nextLegacy.length === 0) {
+            this.storage!.removeItem(BOOKMARKS_STORAGE_KEY);
+          } else {
+            this.storage!.setItem(BOOKMARKS_STORAGE_KEY, JSON.stringify(nextLegacy));
+          }
+        } catch {
+          // ignore
+        }
+        removed = true;
+      }
+      const fresh = this.readFromStorage();
+      if (fresh !== null) {
+        this.bookmarks = fresh;
+      } else {
+        const before = this.bookmarks.length;
+        this.bookmarks = this.bookmarks.filter((bm) => bm.id !== id);
+        if (this.bookmarks.length !== before) removed = true;
+      }
+      return removed;
+    }
+
+    const fresh = this.readFromStorage();
+    if (fresh !== null) {
+      this.bookmarks = fresh;
+    }
     const before = this.bookmarks.length;
     this.bookmarks = this.bookmarks.filter((bm) => bm.id !== id);
     if (this.bookmarks.length !== before) {
-      this.save();
+      this.saveLegacy();
       return true;
     }
     return false;
@@ -551,8 +607,22 @@ export class DogfoodStore {
    */
   clear(): void {
     this.bookmarks = [];
+    if (!this.storage) return;
     try {
-      this.storage?.removeItem(BOOKMARKS_STORAGE_KEY);
+      if (this.supportsPerItemKeys()) {
+        const keysToRemove: string[] = [];
+        const len = this.storage.length ?? 0;
+        for (let i = 0; i < len; i += 1) {
+          const k = this.storage.key!(i);
+          if (k && k.startsWith(BOOKMARK_ITEM_PREFIX)) {
+            keysToRemove.push(k);
+          }
+        }
+        for (const k of keysToRemove) {
+          this.storage.removeItem(k);
+        }
+      }
+      this.storage.removeItem(BOOKMARKS_STORAGE_KEY);
     } catch {
       // Ignore storage errors gracefully.
     }
@@ -571,14 +641,23 @@ export class DogfoodStore {
     return JSON.stringify(payload, null, pretty ? 2 : 0);
   }
 
+  private supportsPerItemKeys(): boolean {
+    return (
+      this.storage !== null &&
+      typeof this.storage.length === "number" &&
+      typeof this.storage.key === "function"
+    );
+  }
+
   private nextId(): string {
     this.idCounter += 1;
     const stamp = Date.now().toString(36);
-    return `bm-${stamp}-${this.instanceToken}-${this.idCounter}`;
+    const rand = Math.random().toString(36).slice(2, 6);
+    return `bm-${stamp}-${this.instanceToken}-${rand}-${this.idCounter}`;
   }
 
-  private readFromStorage(): DogfoodBookmark[] | null {
-    if (!this.storage) return null;
+  private readLegacyArray(): DogfoodBookmark[] {
+    if (!this.storage) return [];
     try {
       const raw = this.storage.getItem(BOOKMARKS_STORAGE_KEY);
       if (!raw) return [];
@@ -595,6 +674,44 @@ export class DogfoodStore {
     }
   }
 
+  private readFromStorage(): DogfoodBookmark[] | null {
+    if (!this.storage) return null;
+    try {
+      const byId = new Map<string, DogfoodBookmark>();
+      // Read legacy array first, then per-item keys override/augment cleanly
+      for (const item of this.readLegacyArray()) {
+        byId.set(item.id, item);
+      }
+      if (this.supportsPerItemKeys()) {
+        const len = this.storage.length ?? 0;
+        for (let i = 0; i < len; i += 1) {
+          const k = this.storage.key!(i);
+          if (!k || !k.startsWith(BOOKMARK_ITEM_PREFIX)) continue;
+          const raw = this.storage.getItem(k);
+          if (!raw) continue;
+          try {
+            const clean = parsePersistedBookmark(JSON.parse(raw));
+            if (clean) byId.set(clean.id, clean);
+          } catch {
+            // Skip malformed per-item entry gracefully
+          }
+        }
+      }
+      const merged = Array.from(byId.values());
+      if (!this.supportsPerItemKeys()) {
+        return merged;
+      }
+      return merged.sort((a, b) => {
+        if (a.createdAt !== b.createdAt) {
+          return b.createdAt.localeCompare(a.createdAt);
+        }
+        return b.id.localeCompare(a.id);
+      });
+    } catch {
+      return [];
+    }
+  }
+
   private load(): void {
     const fresh = this.readFromStorage();
     if (fresh !== null) {
@@ -602,7 +719,7 @@ export class DogfoodStore {
     }
   }
 
-  private save(): void {
+  private saveLegacy(): void {
     if (!this.storage) return;
     try {
       this.storage.setItem(
