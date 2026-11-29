@@ -76,11 +76,20 @@ const REF_OM_MAX = 0.94264;
 const REF_TH_MIN = 0.0;
 const REF_TH_MAX = 1.0;
 
-const MOTION_N_TRANS = 420;
-const MOTION_N_PLOT = 480;
-const SLIDER_SAMPLES = { nTrans: 300, nPlot: 320 };
-const FAST_SLIDER_SAMPLES = { nTrans: 220, nPlot: 240 };
-const SLIDER_FRAME_BUDGET_MS = 1000 / 60;
+interface MotionPolicy {
+  /** The gesture moves the view, so earlier frames can be reprojected onto it. */
+  readonly movesView: boolean;
+  /** Orbit sample budgets, finest first. A frame over budget steps one rung coarser until the next settle. */
+  readonly samples: readonly { readonly nTrans: number; readonly nPlot: number }[];
+}
+const MOTION_SAMPLES = { nTrans: 420, nPlot: 480 };
+const MOTION_POLICY: Record<TapestryMotion, MotionPolicy> = {
+  navigation: { movesView: true, samples: [MOTION_SAMPLES] },
+  pinch: { movesView: true, samples: [MOTION_SAMPLES] },
+  parameters: { movesView: false, samples: [MOTION_SAMPLES] },
+  slider: { movesView: false, samples: [{ nTrans: 300, nPlot: 320 }, { nTrans: 220, nPlot: 240 }] },
+};
+const MOTION_FRAME_BUDGET_MS = 1000 / 60;
 const MIN_REPROJECTED_COVERAGE = 0.8;
 const MIN_REPROJECTED_DETAIL = 0.55;
 const MIN_MOTION_DETAIL = 0.65;
@@ -274,7 +283,7 @@ export class TapestryRenderer {
   private workers: TapestryWorkerPool | null = null;
   private activeJob: (RenderTarget & { motion: boolean; followsPinch?: boolean }) | null = null;
   private latestMotion: { target: RenderTarget; mode: TapestryMotion } | null = null;
-  private fastSliderSampling = false;
+  private motionRung = 0;
   private refiningOnMain = false;
   private refineProgress = 1;
   private referenceFrame: PresentedFrame | null = null;
@@ -569,7 +578,7 @@ export class TapestryRenderer {
   ): void {
     if (this.destroyed || wasm.isDisposed) return;
     this.latestMotion = null;
-    this.fastSliderSampling = false;
+    this.motionRung = 0;
     const target = this.renderTarget(k, a2, view);
     if (this.presentCached(target)) return;
     this.presentForTarget(wasm, target, followPinch);
@@ -589,7 +598,7 @@ export class TapestryRenderer {
     if (this.presentCached(target)) return;
     this.presentForTarget(wasm, target, mode === "pinch");
     const presented = this.lastPresentedFrame;
-    if ((mode === "parameters" || mode === "slider") && !this.activeJob &&
+    if (!MOTION_POLICY[mode].movesView && !this.activeJob &&
         presented && renderKey(presented) === target.key) return;
 
     if (!this.workers?.isAvailable) {
@@ -706,8 +715,8 @@ export class TapestryRenderer {
 
   private continueMotion(wasm: CircleWasmBridge, target: RenderTarget, mode: TapestryMotion): void {
     const { key, params } = target;
-    if ((mode === "navigation" || mode === "pinch") &&
-        this.projectedDetail(this.lastPresentedFrame, params) >= MIN_MOTION_DETAIL) {
+    const { movesView, samples } = MOTION_POLICY[mode];
+    if (movesView && this.projectedDetail(this.lastPresentedFrame, params) >= MIN_MOTION_DETAIL) {
       this.startExact(wasm, target, mode === "pinch");
       return;
     }
@@ -718,10 +727,8 @@ export class TapestryRenderer {
     this.activeJob = job;
     this.refiningOnMain = false;
     this.refineProgress = 0;
-    const samples = mode === "slider"
-      ? (this.fastSliderSampling ? FAST_SLIDER_SAMPLES : SLIDER_SAMPLES)
-      : { nTrans: MOTION_N_TRANS, nPlot: MOTION_N_PLOT };
-    const motionParams = { ...params, ...samples };
+    const rung = Math.min(this.motionRung, samples.length - 1);
+    const motionParams = { ...params, ...samples[rung] };
     const startedAt = performance.now();
     const failed = (): void => {
       if (this.activeJob === job) this.activeJob = null;
@@ -734,11 +741,11 @@ export class TapestryRenderer {
         if (!latest) return;
 
         const frame = { ...motionParams, rgba };
-        if (mode === "slider" && latest.mode === "slider" &&
-            performance.now() - startedAt > SLIDER_FRAME_BUDGET_MS) {
-          this.fastSliderSampling = true;
+        if (latest.mode === mode && rung + 1 < samples.length &&
+            performance.now() - startedAt > MOTION_FRAME_BUDGET_MS) {
+          this.motionRung = rung + 1;
         }
-        if (latest.mode === "parameters" || latest.mode === "slider") {
+        if (!MOTION_POLICY[latest.mode].movesView) {
           this.showFrame(key, frame);
         } else {
           this.presentMotionFrame(latest.target, frame, latest.mode === "pinch");

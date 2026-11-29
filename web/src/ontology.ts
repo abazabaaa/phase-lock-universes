@@ -221,11 +221,20 @@ function describeTiltPhrase(a2: number): string {
   return ` A ${direction} double-pulse tilt reshapes each cycle's peaks and valleys across the ring.`;
 }
 
-function formatFixed(value: number, digits: number): string {
+/** Slider resolution for Pull Strength (K) and Pulse Tilt (a2), matching `step` in `web/index.html`. */
+export const K_STEP = 0.0005;
+export const A2_STEP = 0.001;
+
+/** Decimal places that tell adjacent slider steps apart. */
+const stepDigits = (step: number): number => Math.ceil(-Math.log10(step) - 1e-9);
+export const K_DIGITS = stepDigits(K_STEP);
+export const A2_DIGITS = stepDigits(A2_STEP);
+
+export function formatFixed(value: number, digits: number): string {
   return Number.isFinite(value) ? value.toFixed(digits) : "unresolved";
 }
 
-function formatSigned(value: number, digits: number): string {
+export function formatSigned(value: number, digits: number): string {
   if (!Number.isFinite(value)) return "unresolved";
   const rounded = Object.is(value, -0) ? 0 : value;
   const sign = rounded >= 0 ? "+" : "";
@@ -780,11 +789,11 @@ export function describeMathLens(sample: ProbeSample): MathLensSheet {
   } else {
     kRegime = "critical, K = 1";
   }
-  const kLabel = `K = ${formatFixed(sample.k, 4)} (${kRegime})`;
+  const kLabel = `K = ${formatFixed(sample.k, K_DIGITS)} (${kRegime})`;
 
   const a2Label = hasTilt
-    ? `a2 = ${formatSigned(sample.a2, 3)} (2nd-harmonic double-pulse wave shaping)`
-    : `a2 = ${formatSigned(tilt, 3)} (symmetric pure sine pulse)`;
+    ? `a2 = ${formatSigned(sample.a2, A2_DIGITS)} (2nd-harmonic double-pulse wave shaping)`
+    : `a2 = ${formatSigned(tilt, A2_DIGITS)} (symmetric pure sine pulse)`;
 
   let stretchRateLabel: string;
   if (!Number.isFinite(sample.lyapunov)) {

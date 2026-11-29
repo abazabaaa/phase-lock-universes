@@ -22,12 +22,18 @@ import {
   type WheelGestureInfo,
 } from "./gestureController";
 import {
+  A2_DIGITS,
+  A2_STEP,
+  K_DIGITS,
+  K_STEP,
   TAPESTRY_LANDMARKS,
   UNIVERSE_PRESETS,
   describeMathLens,
   describePaceZone,
   describeProbe,
   describePullStage,
+  formatFixed,
+  formatSigned,
   getTapestryLandmark,
   getUniversePreset,
   type AccentTone,
@@ -121,7 +127,8 @@ function requireEl<T extends HTMLElement>(id: string): T {
 
 function matchPresetId(k: number, a2: number): SimUniverseId {
   for (const preset of UNIVERSE_PRESETS) {
-    if (Math.abs(k - preset.k) < 0.00025 && Math.abs(a2 - preset.a2) < 0.0005) {
+    // Within half a slider step, so only the preset's own slider position matches.
+    if (Math.abs(k - preset.k) < K_STEP / 2 && Math.abs(a2 - preset.a2) < A2_STEP / 2) {
       return preset.id;
     }
   }
@@ -529,22 +536,19 @@ async function boot(): Promise<void> {
     if (!isEngineReady()) return;
     clearPreviewSettleTimer();
     tapestryMotion = mode;
-    if (mode !== "slider" || !sliderPointers.size) {
-      previewSettleTimer = window.setTimeout(() => {
-        previewSettleTimer = null;
-        if (mode === "slider") settleSliders();
-        else scheduleSettledTapestryRender(mode === "pinch");
-      }, PREVIEW_SETTLE_MS);
-    }
-    if (mode === "slider") {
-      if (renderRequestId !== null) {
-        window.cancelAnimationFrame(renderRequestId);
-        renderRequestId = null;
-      }
-      // Workers already keep only the latest pending slider value. Start before the next paint.
+    if (mode === "slider" && sliderPointers.size) {
+      // A held slider settles on release, not on a timer. Workers already keep only
+      // the latest pending slider value, so start before the next paint.
+      cancelScheduledRender();
       renderer.scheduleMotion(wasm, state.k, state.a2, state.view, mode);
       return;
     }
+    // Keyboard slider steps get here too; their `change` event settles at once.
+    previewSettleTimer = window.setTimeout(() => {
+      previewSettleTimer = null;
+      if (mode === "slider") settleSliders();
+      else scheduleSettledTapestryRender(mode === "pinch");
+    }, PREVIEW_SETTLE_MS);
     if (renderRequestId !== null) return;
     renderRequestId = window.requestAnimationFrame(() => {
       renderRequestId = null;
@@ -560,13 +564,16 @@ async function boot(): Promise<void> {
     previewSettleTimer = null;
   }
 
+  function cancelScheduledRender(): void {
+    if (renderRequestId === null) return;
+    window.cancelAnimationFrame(renderRequestId);
+    renderRequestId = null;
+  }
+
   function scheduleSettledTapestryRender(followPinch = false): void {
     if (!isEngineReady()) return;
     clearPreviewSettleTimer();
-    if (renderRequestId !== null) {
-      window.cancelAnimationFrame(renderRequestId);
-      renderRequestId = null;
-    }
+    cancelScheduledRender();
     flushPendingProbe();
     renderer.scheduleRender(wasm, state.k, state.a2, state.view, followPinch);
     overlayDirty = true;
@@ -578,19 +585,23 @@ async function boot(): Promise<void> {
     atlasDirty = true;
   }
 
+  /** Stop the Atlas render in flight, keeping an asset download for `keepA2`. */
+  function cancelAtlasRender(keepA2?: number): void {
+    requestedAtlasA2 = Number.NaN;
+    atlasRemainingRows = 0;
+    atlasWorker.cancel();
+    if (atlasAssetRequest && atlasAssetRequest.a2 !== keepA2) {
+      atlasAssetRequest.abort.abort();
+      atlasAssetRequest = null;
+    }
+  }
+
   function startAtlasRender(): void {
     if (!isEngineReady()) return;
     const a2 = state.a2;
     if (a2 === requestedAtlasA2) return;
 
-    requestedAtlasA2 = Number.NaN;
-    atlasRemainingRows = 0;
-    atlasWorker.cancel();
-    if (atlasAssetRequest && atlasAssetRequest.a2 !== a2) {
-      atlasAssetRequest.abort.abort();
-      atlasAssetRequest = null;
-    }
-
+    cancelAtlasRender(a2);
     const cached = atlasAssetCache.get(a2);
     if (cached) {
       atlasAssetCache.delete(a2);
@@ -676,9 +687,8 @@ async function boot(): Promise<void> {
     pullMathValue.hidden = !state.mathLens;
     tiltMathValue.hidden = !state.mathLens;
     if (state.mathLens) {
-      pullMathValue.textContent = `K = ${state.k.toFixed(4)}`;
-      const signedA2 = `${state.a2 >= 0 ? "+" : ""}${state.a2.toFixed(3)}`;
-      tiltMathValue.textContent = `a₂ = ${signedA2}`;
+      pullMathValue.textContent = `K = ${formatFixed(state.k, K_DIGITS)}`;
+      tiltMathValue.textContent = `a₂ = ${formatSigned(state.a2, A2_DIGITS)}`;
     }
 
     // Landmark dock visibility, active highlight & aria-pressed
@@ -1832,11 +1842,7 @@ async function boot(): Promise<void> {
     const nextA2 = sliderTilt.valueAsNumber;
     if (!Number.isFinite(nextA2) || nextA2 === state.a2) return;
     if (!tiltNeedsSettle) {
-      atlasWorker.cancel();
-      atlasAssetRequest?.abort.abort();
-      atlasAssetRequest = null;
-      requestedAtlasA2 = Number.NaN;
-      atlasRemainingRows = 0;
+      cancelAtlasRender();
       sliderAtlasTarget = null;
     }
     state.a2 = clamp(nextA2, -0.45, 0.45);
@@ -2172,10 +2178,7 @@ async function boot(): Promise<void> {
       window.cancelAnimationFrame(rafId);
       rafId = null;
     }
-    if (renderRequestId !== null) {
-      window.cancelAnimationFrame(renderRequestId);
-      renderRequestId = null;
-    }
+    cancelScheduledRender();
     clearPreviewSettleTimer();
     if (hashDebounceTimer !== null) {
       window.clearTimeout(hashDebounceTimer);
