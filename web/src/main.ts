@@ -1,3 +1,4 @@
+import { setupExperiments } from "./experimentPanel";
 import { AtlasWorkerClient, type AtlasFrame } from "./atlasWorkerClient";
 import {
   BOOKMARK_ITEM_PREFIX,
@@ -506,7 +507,7 @@ async function boot(): Promise<void> {
       window.clearTimeout(hashDebounceTimer);
       hashDebounceTimer = null;
     }
-    const nextHash = encodeStateHash(buildSimUrlState());
+    const nextHash = encodeStateHash(buildSimUrlState()) + experiments.suffix;
     if (window.location.hash !== nextHash) {
       window.history.replaceState(null, "", nextHash);
     }
@@ -527,6 +528,7 @@ async function boot(): Promise<void> {
       probeOmega: state.probeOmega,
       hoverOmega: state.hoverOmega,
       probeOrbitPoints: currentProbe.orbitPoints,
+      building: experiments.building,
       probeTone: currentTone,
       mathLens: state.mathLens,
       showLandmarks: isNearReferenceUniverse(state.k, state.a2),
@@ -1007,6 +1009,7 @@ async function boot(): Promise<void> {
     next: "guide" | "notes" | null,
     restoreFocus = true,
   ): void {
+    if (next) experiments.stop();
     const prev = state.activeDrawer;
     if (next !== null) {
       if (prev === null) {
@@ -1127,6 +1130,7 @@ async function boot(): Promise<void> {
   }
 
   function jumpNearbyForGoal(goalId: FieldGuideGoalId): void {
+    experiments.close();
     setDrawer(null, false);
     compareSnapshot = null;
     state.compareSplit = null;
@@ -1194,6 +1198,7 @@ async function boot(): Promise<void> {
   }
 
   function restoreBookmark(bm: DogfoodBookmark): void {
+    experiments.close();
     const clean = sanitizeSimUrlState(bm.state);
     compareSnapshot = null;
     state.k = clean.k;
@@ -1430,6 +1435,7 @@ async function boot(): Promise<void> {
   // Interactive Tapestry gesture controller
   const stageGesture = new SurfaceGestureController(tapestryStage, {
     shouldIgnoreTarget: (target) => {
+      if (experiments.mode === "many") return true;
       if (!(target instanceof Element)) return false;
       return (
         target.closest('[data-gesture-ignore="true"], button, input, a, label') !==
@@ -1550,7 +1556,7 @@ async function boot(): Promise<void> {
 
   // Live hover ghost hairline & unlocked live hover preview
   tapestryStage.addEventListener("pointermove", (ev: PointerEvent) => {
-    if (ev.pointerType === "touch" || stageGesture.isDragging() || draggingCompareDivider) {
+    if (experiments.mode === "many" || ev.pointerType === "touch" || stageGesture.isDragging() || draggingCompareDivider) {
       return;
     }
     if (
@@ -1712,6 +1718,7 @@ async function boot(): Promise<void> {
   });
 
   btnCompareRef.addEventListener("click", () => {
+    if (state.compareSplit === null) experiments.close();
     if (state.compareSplit !== null) {
       state.compareSplit = null;
       if (compareSnapshot !== null) {
@@ -1908,7 +1915,9 @@ async function boot(): Promise<void> {
   // URL hash external navigation support
   window.addEventListener("hashchange", () => {
     if (!isEngineReady()) return;
-    const next = buildInitialState(window.location.hash);
+    const hash = window.location.hash;
+    experiments.close();
+    const next = buildInitialState(hash);
     compareSnapshot = null;
     state.universeId = next.universeId;
     state.k = next.k;
@@ -1924,6 +1933,7 @@ async function boot(): Promise<void> {
     refreshProbeAndUI(true, false);
     startAtlasRender();
     scheduleSettledTapestryRender();
+    experiments.restore(hash);
   });
 
   // Cross-tab persistence sync via browser storage events
@@ -1989,7 +1999,7 @@ async function boot(): Promise<void> {
       return;
     }
 
-    if (isTypingTarget) return;
+    if (isTypingTarget || (target instanceof Element && target.closest("#lab"))) return;
     const key = ev.key.toLowerCase();
     if (state.activeDrawer !== null && key !== "g" && key !== "n") return;
 
@@ -2081,6 +2091,61 @@ async function boot(): Promise<void> {
     resizeObserver.observe(foldingCurveCanvas.parentElement);
   }
 
+  const experiments = setupExperiments(wasm, {
+    state,
+    probe: () => currentProbe,
+    prepare() {
+      if (state.compareSplit !== null) btnCompareRef.click();
+      flushPendingProbe();
+      state.isLockedPin = true;
+      if (experiments.mode === "build" && ensureOmegaVisibleInView(state.probeOmega)) {
+        scheduleSettledTapestryRender();
+      }
+      syncControlStates();
+      scheduleUrlHashSync();
+    },
+    visit(slice) {
+      Object.assign(state, slice);
+      state.cropMode = "full";
+      const inEye = slice.probeOmega > .31 && slice.probeOmega < .39;
+      state.view = inEye && experiments.mode === "predict"
+        ? { omMin: .31, omMax: .39, thMin: 0, thMax: 1 }
+        : { omMin: 0, omMax: 1, thMin: 0, thMax: 1 };
+      state.isLockedPin = true;
+      refreshProbeAndUI(true, false);
+      startAtlasRender();
+      scheduleSettledTapestryRender();
+      flushUrlHash();
+    },
+    apply({ k, a2 }, moving) {
+      const tiltChanged = state.a2 !== a2;
+      state.k = k;
+      state.a2 = a2;
+      refreshProbeAndUI(true, false);
+      if (moving) {
+        if (tiltChanged) {
+          if (!tiltNeedsSettle) cancelAtlasRender();
+          tiltNeedsSettle = true;
+          tiltPreviewDirty = true;
+        }
+        cancelScheduledRender();
+        clearPreviewSettleTimer();
+        renderer.scheduleMotion(wasm, k, a2, state.view, "slider");
+      } else {
+        startAtlasRender();
+        scheduleSettledTapestryRender();
+        flushUrlHash();
+      }
+    },
+    share: () => void copyShareLink(),
+    redraw() { overlayDirty = true; scheduleUrlHashSync(); },
+    snapshot: () => renderer.snapshot(state.view),
+  });
+  requireEl("guide-predict").onclick = () => {
+    setDrawer(null, false);
+    experiments.predict();
+  };
+
   // Initial synchronous UI sync & render kickoff
   syncCanvasSizes(false);
   renderFieldGuideUI(fieldGuide.getState());
@@ -2088,6 +2153,8 @@ async function boot(): Promise<void> {
   updateProbeUI(false);
   scheduleSettledTapestryRender();
   startAtlasRender();
+
+  experiments.restore(location.hash);
 
   // Main animation & progressive refinement loop
   let lastFrameMs = performance.now();
@@ -2106,6 +2173,7 @@ async function boot(): Promise<void> {
     // Moving between displays can change DPR without resizing any CSS box.
     if (window.devicePixelRatio !== lastPixelRatio) syncCanvasSizes(true);
     flushPendingProbe();
+    if (!state.activeDrawer) experiments.tick(dtSec);
     renderer.tickRefinement(wasm);
     const refinementProgress = renderer.getRefinementProgress();
     if (refinementProgress !== lastRefinementProgress) {

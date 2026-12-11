@@ -44,6 +44,15 @@ By default, every readout, badge, landmark, and Field Guide prompt uses plain ph
 - **Field Guide (`G`):** Five interactive discovery milestones with *Jump Nearby* hints and `localStorage` persistence.
 - **Team Field Notes (`N`):** Bookmark moments with optional notes, copy exact shareable URL hashes (`#u=...`), and export notes as JSON.
 
+### Experiments
+
+Select **Experiments** above the tapestry. All four modes use the same compiled circle map as the explorer. Closing the panel keeps the current settings.
+
+- **Build** follows a settled orbit at the pin. Step through individual landings or play through 4,096 kicks. Brightness records repeat visits in a screen row. Moving gold dots then sample neighboring columns as the full multi-start rendering is revealed.
+- **Many starts** tracks 256 evenly spaced initial phases at one pace. Color identifies the origin. The connecting curves link start and current positions, with no intermediate history. Try the center at Pull 1.30 and 3.17. Press **+100 kicks**, then **Step** repeatedly. The highlighted point alternates in the first case and settles in the second. Positions 0 and 1 coincide around the circle.
+- **Sweep** interpolates both Pull and Tilt. Adjust the main sliders and press **Set start**, then repeat for **Set end**. Play, reverse or scrub. Blue ticks jump to selected changes in the pinned rhythm sampled at 81 positions. Narrow transitions can be missed. **Trace previous** overlays a faint earlier raster. **Copy sweep** shares the endpoints, duration, view, pin and playback position. Links open paused.
+- **Predict** also opens from the Field Guide. Choose an outcome before the simulator moves to the target settings. The five rounds use probe and twin measurements. The score lasts for this page session and is independent of saved discoveries.
+
 ---
 
 ## 3. Running Locally

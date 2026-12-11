@@ -16,6 +16,7 @@ export interface TapestryOverlayOptions {
   probeOmega: number;
   hoverOmega: number | null;
   probeOrbitPoints: Float32Array;
+  building?: boolean;
   probeTone: "ivory" | "amber" | "gold" | "crimson" | "cyan";
   mathLens: boolean;
   showLandmarks: boolean;
@@ -905,6 +906,14 @@ export class TapestryRenderer {
     return { omega, theta };
   }
 
+  /** Only trace a raster in the same coordinate system as the active view. */
+  snapshot(view: TapestryView): ImageData | null {
+    const f = this.lastPresentedFrame;
+    if (!f || f.omMin !== view.omMin || f.omMax !== view.omMax ||
+        f.thMin !== view.thMin || f.thMax !== view.thMax) return null;
+    return new ImageData(f.rgba, f.width, f.height);
+  }
+
   coordsToScreen(
     omega: number,
     theta: number,
@@ -1322,7 +1331,7 @@ export class TapestryRenderer {
     }
 
     // 3. Active Probe Hairline & Glowing Orbit Dots
-    this.drawProbeHairline(ctx, opts, w, h);
+    if (!opts.building) this.drawProbeHairline(ctx, opts, w, h);
 
     // 4. Clickable Landmark Pins
     if (opts.showLandmarks && opts.landmarks.length > 0) {

@@ -189,6 +189,7 @@
                 data-gesture-ignore="true"
                 aria-label="Tapestry quick actions"
               >
+                <button id="experiments" class="hud-btn" aria-controls="lab" aria-expanded="false">Experiments</button>
                 <button
                   type="button"
                   id="btn-crop-mode"
@@ -248,6 +249,50 @@
               </div>
             </div>
 
+            <section id="lab" aria-label="Tapestry experiments" hidden>
+              <div class="lab-row" id="lab-modes">
+                <button class="hud-btn" data-mode="build">Build</button>
+                <button class="hud-btn" data-mode="many">Many starts</button>
+                <button class="hud-btn" data-mode="sweep">Sweep</button>
+                <button class="hud-btn" data-mode="predict">Predict</button>
+                <button class="hud-btn" id="lab-close">Close</button>
+              </div>
+              <div id="lab-build" class="lab-row" hidden>
+                <span>Pin a column or try</span>
+              </div>
+              <div id="lab-examples" class="lab-row" hidden>
+                <span>Center pull</span>
+              </div>
+              <label id="lab-track">Follow a start <input id="lab-focus" type="range" min="0" max="255" value="56"></label>
+              <div id="lab-sweep" hidden>
+                <div class="lab-row">
+                  <button id="lab-start" class="hud-btn" title="Save current Pull and Tilt as start"></button>
+                  <button id="lab-end" class="hud-btn" title="Save current Pull and Tilt as end"></button>
+                  <select id="lab-duration" aria-label="Sweep duration">
+                    <option value="8">8 sec</option><option selected value="20">20 sec</option><option value="60">60 sec</option>
+                  </select>
+                  <label><input type="checkbox" id="lab-ghost"> Trace previous</label>
+                  <button class="hud-btn" id="lab-share">Copy sweep</button>
+                </div>
+                <div id="lab-timeline">
+                  <input type="range" id="lab-seek" min="0" max="1" step="0.0001" value="0" aria-label="Sweep position">
+                  <div id="lab-marks"></div>
+                </div>
+              </div>
+              <div id="lab-transport" class="lab-row">
+                <button id="lab-play" class="hud-btn">Play</button>
+                <button id="lab-reverse" class="hud-btn">Reverse</button>
+                <button id="lab-step" class="hud-btn">Step</button>
+                <button id="lab-skip" class="hud-btn">+100 kicks</button>
+                <button id="lab-reset" class="hud-btn">Restart</button>
+                <span id="lab-readout"></span>
+              </div>
+              <div id="lab-predict" hidden>
+                <div id="lab-question" aria-live="polite"></div>
+                <div id="lab-options" class="lab-row"></div>
+              </div>
+            </section>
+
             <div
               id="compare-bar"
               class="compare-bar"
@@ -287,6 +332,7 @@
                 class="stage-canvas stage-canvas-overlay"
                 aria-label="Phase-Lock Tapestry interactive probe hairline and landmarks"
               ></canvas>
+              <canvas id="lab-canvas" class="stage-canvas" hidden aria-label="Experiment visualization"></canvas>
             </div>
           </div>
 
@@ -601,6 +647,7 @@
         <div id="guide-progress-fill" class="progress-fill" style="width: 0%"></div>
       </div>
 
+      <button class="utility-btn" id="guide-predict">Play five prediction rounds</button>
       <div id="field-guide-list" class="drawer-body"></div>
 
       <div class="drawer-footer">

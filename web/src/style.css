@@ -1540,3 +1540,74 @@ button {
     gap: 7px;
   }
 }
+
+/* Experiments use the existing stage so sliders and the inspector stay live. */
+#experiments, #lab-play, #guide-predict {
+  border-color: #806136;
+  color: var(--accent-gold-ink);
+}
+#guide-predict { margin: 10px 18px 0; justify-content: center; }
+#lab {
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  padding: 9px 11px;
+  color: var(--ink-secondary);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.lab-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+#lab > :not(:first-child), #lab-options { margin-top: 8px; }
+#lab-close { margin-left: auto; }
+#lab select {
+  background: var(--bg-elevated);
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  padding: 3px;
+}
+#lab input { accent-color: var(--accent-gold); vertical-align: middle; }
+#lab-readout { flex: 1 1 210px; }
+#lab-question { color: var(--ink-primary); }
+#lab button:disabled { opacity: .55; cursor: default; }
+#lab-timeline { position: relative; margin-top: 4px; padding-bottom: 18px; }
+#lab-seek { width: 100%; margin: 0; cursor: pointer; }
+#lab-marks { position: absolute; bottom: 0; left: 8px; right: 8px; }
+#lab-marks button.hud-btn {
+  min-height: 0;
+  padding: 0;
+  backdrop-filter: none;
+  position: absolute;
+  bottom: -4px;
+  width: 18px;
+  height: 18px;
+  transform: translateX(-50%);
+  background: linear-gradient(to right,transparent 8px,var(--accent-cyan) 8px 10px,transparent 10px);
+  border: none;
+}
+#lab-canvas { pointer-events: none; }
+#lab-canvas.trace { mix-blend-mode: screen; opacity: .23; }
+.tapestry-stage:has(#lab-canvas.many) { cursor: default; touch-action: pan-y; }
+@media (min-width: 1025px) {
+  .app-shell:has(#lab:not([hidden])) { height: auto; }
+  .app-shell:has(#lab:not([hidden])) .inspector-column {
+    max-height: max(620px, calc(100dvh - 110px));
+    overflow-y: auto;
+  }
+  .app-shell:has(#lab:not([hidden])) .tapestry-stage { min-height: 290px; }
+  .app-shell:has(#lab:not([hidden])) .tapestry-viewport-shell { min-height: min-content; }
+}
+@media (max-width: 640px) {
+  #lab { padding: 8px; }
+  #lab .hud-btn { min-height: 32px; }
+  #lab-modes { gap: 4px; }
+  #lab-modes .hud-btn { padding-inline: 6px; }
+}
+
+#lab-examples[hidden] + #lab-track { display: none; }
+#lab-track { display: inline-flex; align-items: center; gap: 8px; }
+#lab-track input { cursor: pointer; }
